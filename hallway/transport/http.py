@@ -158,6 +158,9 @@ class HttpTransport(Transport):
         host = f"[{self.host}]" if ":" in self.host else self.host
         return f"http://{host}:{self.port}{self.path}"
 
+    def endpoint(self) -> dict[str, str]:
+        return {"type": "http", "url": self.url}
+
     # -- life cycle ------------------------------------------------------
 
     def start(self, server: Server) -> None:

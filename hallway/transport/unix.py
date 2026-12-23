@@ -63,6 +63,9 @@ class UnixTransport(Transport):
                 f"allows {MAX_PATH_BYTES}): {self.path}"
             )
 
+    def endpoint(self) -> dict[str, str]:
+        return {"type": "unix", "path": self.path}
+
     def start(self, server: Server) -> None:
         self._server = server
         listener = self._bind()

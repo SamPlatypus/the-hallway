@@ -14,13 +14,17 @@ from hallway import Limits, RpcError
 from hallway.client import Client, ClientError
 from hallway.errors import TransportError
 from hallway.protocol import jsonrpc
+from hallway.transport.base import Transport
+from hallway.transport.reactor import Reactor
 from hallway.transport.stdio import StdioTransport
 from hallway.transport.unix import MAX_PATH_BYTES, UnixTransport
 
 from .support import (
+    INITIALIZED,
     ROOT,
     RawSocket,
     ServerCase,
+    in_thread,
     initialize,
     legacy,
     modern,
@@ -214,6 +218,29 @@ for line in sys.stdin:
             self.assertEqual(client.protocol_version, "2024-11-05")
             client.ping()
 
+    def test_messages_that_arrive_while_the_server_starts(self):
+        """They are answered in order, once everything is ready."""
+
+        class SlowTransport(Transport):
+            def start(self, server):
+                time.sleep(0.2)
+
+        inward, client_out = os.pipe()
+        client_in, outward = os.pipe()
+        self.addCleanup(os.close, client_in)
+        with open(client_out, "wb") as stream:
+            for message in (initialize(1), INITIALIZED, legacy(2, "x/echo"), legacy(3, "ping")):
+                stream.write(json.dumps(message).encode() + b"\n")
+            stream.flush()
+            server = self.server(StdioTransport(inward, outward), SlowTransport(), start=False)
+            server.method("x/echo", lambda ctx, params: {"ready": server.state == "running"})
+            server.start()
+            with open(client_in, "rb", closefd=False) as answers:
+                received = [json.loads(answers.readline()) for _ in range(3)]
+        # Only the ping may overtake the request that needs the worker pool.
+        self.assertEqual([answer["id"] for answer in received], [1, 3, 2])
+        self.assertEqual(received[2]["result"], {"ready": True})
+
     def test_pipes_given_as_descriptors(self):
         their_in, our_out = os.pipe()
         our_in, their_out = os.pipe()
@@ -385,6 +412,34 @@ server.stop()
             [*python_command(code), self.path], capture_output=True, text=True, timeout=30
         )
         self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+
+class SharedLoop(unittest.TestCase):
+    def test_quick_hand_over(self):
+        """The thread may be needed again while it is just ending."""
+        reactor = Reactor()
+        ran = []
+        problems = []
+        hook, threading.excepthook = threading.excepthook, problems.append
+        self.addCleanup(setattr, threading, "excepthook", hook)
+
+        def use():
+            for _ in range(200):
+                reactor.acquire()
+                reactor.call(ran.append, 1)
+                reactor.release()
+
+        for user in [in_thread(use) for _ in range(3)]:
+            user()
+        self.assertEqual((len(ran), problems), (600, []))
+
+    def test_released_by_its_own_thread(self):
+        reactor = Reactor()
+        reactor.acquire()
+        reactor.call(reactor.release)
+        reactor.acquire()  # either before or after that; both must work
+        self.assertTrue(reactor.run_and_wait(lambda: None))
+        reactor.release()
 
 
 class ImportCost(unittest.TestCase):

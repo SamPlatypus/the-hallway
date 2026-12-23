@@ -17,13 +17,20 @@ if TYPE_CHECKING:
         LifecycleError as LifecycleError,
         RpcError as RpcError,
     )
+    from .registry.definitions import DefinitionError as DefinitionError
+    from .registry.folder import Folder as Folder
+    from .registry.registry import Entry as Entry, Registry as Registry
     from .server.core import Limits as Limits, Server as Server
 
 _EXPORTS = {
     "ConfigError": "hallway.errors",
+    "DefinitionError": "hallway.registry.definitions",
+    "Entry": "hallway.registry.registry",
+    "Folder": "hallway.registry.folder",
     "HallwayError": "hallway.errors",
     "LifecycleError": "hallway.errors",
     "Limits": "hallway.server.core",
+    "Registry": "hallway.registry.registry",
     "RpcError": "hallway.errors",
     "Server": "hallway.server.core",
 }

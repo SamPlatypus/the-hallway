@@ -222,20 +222,22 @@ class LifeCycle(ServerCase):
                     release.wait(5)
 
         server.mount(Slow())
+        server.method("x/work", lambda ctx, params: {"done": True})
         server.start()
         client = self.client(server, protocol="legacy")
         restarting = threading.Thread(target=server.restart)
         restarting.start()
         self.assertTrue(entered.wait(5))
         answers = []
-        asking = threading.Thread(target=lambda: answers.append(client.request("ping")))
+        asking = threading.Thread(target=lambda: answers.append(client.request("x/work")))
         asking.start()
+        client.ping()  # needs nothing that has to be started
         time.sleep(0.05)
         self.assertEqual(answers, [])
         release.set()
         asking.join(5)
         restarting.join(5)
-        self.assertEqual(answers, [{}])  # and the legacy session survived
+        self.assertEqual(answers, [{"done": True}])  # and the legacy session survived
 
     def test_stop_waits_for_running_requests(self):
         server = self.server()

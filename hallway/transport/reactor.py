@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
+    #: A socket, or the number of any file descriptor that can be polled.
+    Pollable = socket.socket | int
+
 _log = log.get("io")
 
 
@@ -69,6 +72,10 @@ class Reactor:
             self._users += 1
             if self._users > 1:
                 return
+            if self._thread is not None:
+                # The thread before could not be waited for, because it was the
+                # one that called release(). Two must never run at once.
+                self._thread.join()
             self._stopping = False
             self._signalled = False
             self._selector = selectors.DefaultSelector()
@@ -85,10 +92,9 @@ class Reactor:
             self._users -= 1
             if self._users:
                 return
-            thread, self._thread = self._thread, None
-        self.call(self._stop)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
+            self.call(self._stop)
+            if self._thread is not None and self._thread is not threading.current_thread():
+                self._thread.join(timeout)
 
     def call(self, function: Callable[..., object], *args: Any) -> None:
         """Run ``function(*args)`` on the reactor thread soon."""
@@ -122,15 +128,15 @@ class Reactor:
 
     # -- for code on the reactor thread ----------------------------------
 
-    def watch(self, sock: socket.socket, events: int, callback: Callable[[int], object]) -> None:
+    def watch(self, sock: Pollable, events: int, callback: Callable[[int], object]) -> None:
         assert self._selector is not None
         self._selector.register(sock, events, callback)
 
-    def rewatch(self, sock: socket.socket, events: int, callback: Callable[[int], object]) -> None:
+    def rewatch(self, sock: Pollable, events: int, callback: Callable[[int], object]) -> None:
         assert self._selector is not None
         self._selector.modify(sock, events, callback)
 
-    def unwatch(self, sock: socket.socket) -> None:
+    def unwatch(self, sock: Pollable) -> None:
         if self._selector is not None:
             try:
                 self._selector.unregister(sock)

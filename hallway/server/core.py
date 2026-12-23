@@ -29,8 +29,9 @@ if TYPE_CHECKING:
 
 _log = log.get("server")
 
-# Where a handler runs.
-INLINE = "inline"  # on the thread that read the message; must not block
+# Where a handler runs. Inline handlers may also run while the server starts or
+# restarts, so they must neither block nor rely on a feature that was started.
+INLINE = "inline"  # on the thread that read the message
 LIGHT = "light"  # in the pool; short work such as listing or reading
 HEAVY = "heavy"  # in the pool, with limited concurrency; tool calls
 
@@ -451,7 +452,9 @@ class Server:
         """Run a request, or hold it back while the server is restarting."""
         refusal: RpcError | None = None
         with self._cond:
-            if self._gate == _HOLD:
+            if self._gate == _HOLD and self.methods[ctx.method].lane != INLINE:
+                # Inline methods need nothing that has to be started. Above
+                # all, "initialize" decides how the messages after it are read.
                 if len(self._held) < self.limits.max_queue:
                     self._held.append(ctx)
                     return

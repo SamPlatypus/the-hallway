@@ -60,6 +60,10 @@ class Transport:
 
     name = "transport"
 
+    def endpoint(self) -> dict[str, str] | None:
+        """How other processes can connect, once started. None if they cannot."""
+        return None
+
     def start(self, server: Server) -> None:
         """Begin accepting messages. Called once per server start."""
         raise NotImplementedError
