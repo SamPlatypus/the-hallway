@@ -11,7 +11,7 @@ import itertools
 import threading
 
 from .. import log
-from ..errors import RequestCancelled, RpcError
+from ..errors import NoAnswer, RequestCancelled, RpcError
 from ..protocol import jsonrpc, versions
 from ..transport.base import NullSink, Sink
 from .context import RequestContext
@@ -302,7 +302,7 @@ class Connection:
         try:
             payload = jsonrpc.encode(jsonrpc.request(request_id, method, params))
             if not target.send(payload, jsonrpc.REQUEST):
-                raise RpcError(jsonrpc.INTERNAL_ERROR, "The client has no open stream to ask on")
+                raise NoAnswer(jsonrpc.INTERNAL_ERROR, "The client has no open stream to ask on")
             answered = reply.event.wait(limit)
         finally:
             if remove is not None:
@@ -318,13 +318,13 @@ class Connection:
             if reply.cancelled:
                 raise RequestCancelled("cancelled while waiting for the client")
             assert not answered
-            raise RpcError(
+            raise NoAnswer(
                 jsonrpc.INTERNAL_ERROR, f"The client did not answer {method} in {limit:g} s"
             )
         if "error" in reply.message:
             problem = reply.message["error"]
             text = problem.get("message") if isinstance(problem, dict) else None
-            raise RpcError(jsonrpc.INTERNAL_ERROR, f"The client refused {method}: {text or '?'}")
+            raise NoAnswer(jsonrpc.INTERNAL_ERROR, f"The client refused {method}: {text or '?'}")
         value = reply.message.get("result")
         return value if isinstance(value, dict) else {}
 

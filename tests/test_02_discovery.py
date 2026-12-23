@@ -12,7 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from hallway.registry import listing, watch
+from hallway.errors import Unavailable
+from hallway.registry import folder, listing, watch
 from hallway.registry.folder import Folder
 from hallway.registry.registry import Entry, Registry
 from hallway.registry.servers import process_start, running
@@ -33,7 +34,7 @@ class FolderCase(ServerCase):
         self.database = os.path.join(self.tempdir(), "registry.db")
         self.loaded = []
 
-    def load(self, path):
+    def load(self, path, fingerprint=None):
         self.loaded.append(os.path.basename(path))
         if os.path.isdir(path):
             path = os.path.join(path, "__init__.json")
@@ -92,6 +93,68 @@ class Folders(FolderCase):
         self.tools(registry)
         self.assertEqual(self.loaded, ["package", "package"])
 
+    def test_a_file_that_others_use(self):
+        self.write("a.json", "one")
+        self.write("b.json", "two")
+        shared = self.write("_shared.json", text="1")
+        registry = self.registry()
+        self.assertEqual(self.tools(registry), ["one", "two"])
+        self.tools(registry)
+        self.assertEqual(self.loaded, ["a.json", "b.json"])
+        self.write("_shared.json", text="2")
+        self.tools(registry)
+        os.unlink(shared)
+        self.tools(registry)
+        self.assertEqual(self.loaded, ["a.json", "b.json"] * 3)
+
+    def test_an_error_that_may_pass(self):
+        """Unlike a mistake in a file, it is worth trying again."""
+        path = self.write("a.json", "one")
+        problem = [Unavailable("the memory is full")]
+        load = self.load
+
+        def picky(path, fingerprint):
+            if problem:
+                self.loaded.append("failed")
+                raise problem[0]
+            return load(path)
+
+        self.load = picky
+        registry = self.registry()
+        self.assertEqual(self.tools(registry), [])
+        self.assertEqual(registry.source(path).error, "the memory is full")
+        problem.clear()
+        self.assertEqual(self.tools(registry), [])  # not all the time
+        self.assertEqual(self.loaded, ["failed"])
+        with mock.patch.object(folder, "RETRY_SECONDS", -1):
+            problem.append(Unavailable("still full"))
+            self.write("a.json", "one", "two")
+            self.tools(registry)
+            problem.clear()
+            self.assertEqual(self.tools(registry), ["one", "two"])
+        self.assertIsNone(registry.source(path).error)
+
+    def test_targets(self):
+        """What carries out the work is not stored, but set when needed."""
+
+        class Bound(Folder):
+            def bind(self, path, fingerprint, info, entries):
+                for entry in entries:
+                    entry.target = (os.path.basename(path), fingerprint, info["names"])
+
+        path = self.write("a.json", "one")
+        first = self.registry()
+        self.tools(first)
+        self.assertIsNone(first.get("tool", "one").target)
+        first.close()
+        second = Registry(self.database)
+        self.addCleanup(second.close)
+        folder = second.add_folder(Bound(self.plugins, self.load, suffix=".json"))
+        self.assertEqual(self.tools(second), ["one"])
+        self.assertEqual(
+            second.get("tool", "one").target, ("a.json", folder.fingerprint(path), ["one"])
+        )
+
     def test_a_broken_file_keeps_its_last_good_version(self):
         path = self.write("a.json", "one")
         registry = self.registry()
@@ -132,7 +195,7 @@ class Folders(FolderCase):
 import json
 from hallway import Folder, Registry
 
-def load(path):
+def load(path, fingerprint):
     raise AssertionError("loaded again")
 
 registry = Registry({self.database!r})
@@ -185,7 +248,7 @@ print(json.dumps([name for name in modules if "hallway.registry." + name in sys.
         entered, release = threading.Event(), threading.Event()
         load = registry.folders[0].load
 
-        def slowly(path):
+        def slowly(path, fingerprint):
             entered.set()
             release.wait(5)
             return load(path)
@@ -274,7 +337,7 @@ class HotLoading(FolderCase):
         problem = [OSError("the library is not installed")]
         load = self.load
 
-        def picky(path):
+        def picky(path, fingerprint):
             if problem:
                 raise problem[0]
             return load(path)
@@ -337,12 +400,18 @@ class RunningServers(ServerCase):
         server.stop()
         self.assertEqual(running(self.store), [])
 
+    def test_a_server_for_its_own_program_only(self):
+        server = self.server(start=False)
+        server.mount(Registry(self.database))
+        server.start()
+        self.assertEqual(running(self.store), [])
+
     def test_a_killed_server_disappears(self):
         code = f"""
-from hallway import Server
-from hallway.registry.registry import Registry
+from hallway import Registry, Server, UnixTransport
 server = Server("victim")
 server.mount(Registry({self.database!r}))
+server.add_transport(UnixTransport({self.database + ".sock"!r}))
 server.start()
 print("ready", flush=True)
 sys.stdin.read()

@@ -16,6 +16,9 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 
+[project.scripts]
+hallway = "hallway.cli:main"
+
 [tool.setuptools.dynamic]
 version = { attr = "hallway.__version__" }
 
@@ -49,5 +52,6 @@ combine-as-imports = true
 [tool.mypy]
 python_version = "3.10"
 packages = ["hallway"]
+exclude = ["hallway/kit/templates/.*_test\\.py$"]
 strict = true
 warn_unreachable = true

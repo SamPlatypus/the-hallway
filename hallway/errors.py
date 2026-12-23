@@ -23,7 +23,39 @@ class TransportError(HallwayError):
     """A connection could not be opened, or broke."""
 
 
-class RequestCancelled(HallwayError):
+class Unavailable(HallwayError):
+    """Not possible at the moment, for example because memory is short."""
+
+
+class ToolError(HallwayError):
+    """A problem that the language model should read, in words it understands.
+
+    Raise it in a tool when something is wrong that the model can react to:
+    "There is no file named notes.txt. Did you mean note.txt?"
+    """
+
+
+class CannotAsk(ToolError):
+    """The app in use lacks something, such as a way to ask the user.
+
+    A tool may catch it and do without. Otherwise the client learns from the
+    error which ``capability`` it would have needed.
+    """
+
+    def __init__(self, message: str, capability: str) -> None:
+        super().__init__(message)
+        self.capability = capability
+
+
+class ControlFlow(BaseException):
+    """Ends a handler early, although nothing is wrong.
+
+    Like ``KeyboardInterrupt`` this is not an ``Exception``, so that a tool
+    which catches every ``Exception`` does not continue by accident.
+    """
+
+
+class RequestCancelled(ControlFlow):
     """The client cancelled the request that is being handled."""
 
 
@@ -48,7 +80,11 @@ class RpcError(HallwayError):
         return error
 
 
-class InputRequired(HallwayError):
+class NoAnswer(RpcError):
+    """The client was asked something, but refused or did not reply."""
+
+
+class InputRequired(ControlFlow):
     """Raised inside a handler when it cannot finish without the client's help.
 
     ``requests`` maps a key to a request object (``elicitation/create``,

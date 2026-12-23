@@ -1,0 +1,119 @@
+"""The ``hallway`` command."""
+
+from __future__ import annotations
+
+import sys
+
+from .. import __version__, log
+from ..errors import HallwayError
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    import argparse
+    from collections.abc import Sequence
+    from typing import Any
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    options = parser.parse_args(arguments)
+    if options.log:
+        log.configure(options.log)
+    try:
+        code: int = options.run(options)
+        sys.stdout.flush()
+        return code
+    except HallwayError as exc:
+        print(f"hallway: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+    except BrokenPipeError:  # such as: hallway tools | head
+        _discard_output()
+        return 141
+
+
+def _discard_output() -> None:
+    """Python flushes its streams when it ends, and would report the same error."""
+    import os
+
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (OSError, ValueError):
+        pass
+
+
+def _parser() -> argparse.ArgumentParser:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="hallway", description="Local tools for the language model on your phone."
+    )
+    parser.add_argument("--version", action="version", version=f"hallway {__version__}")
+    commands = parser.add_subparsers(title="commands", metavar="COMMAND", required=True)
+
+    def command(name: str, run: str, text: str) -> Any:
+        found = commands.add_parser(name, help=text, description=text)
+        found.set_defaults(run=_lazy(run))
+        found.add_argument(
+            "--home", metavar="DIR", help="where plugins and settings are (default: ~/.hallway)"
+        )
+        found.add_argument("--log", choices=list(log.LEVELS), help="how much to report on stderr")
+        return found
+
+    serve = command("serve", "serve:serve", "Run the server.")
+    serve.add_argument(
+        "--stdio", action="store_true", help="talk to the program that started it (default)"
+    )
+    serve.add_argument(
+        "--http", metavar="PORT", type=int, nargs="?", const=8765, help="accept HTTP on this phone"
+    )
+    serve.add_argument(
+        "--socket", metavar="PATH", nargs="?", const="", help="accept clients at a Unix socket"
+    )
+    serve.add_argument(
+        "--no-token", action="store_true", help="let every app on the phone use the HTTP port"
+    )
+    serve.add_argument(
+        "--plugins", metavar="DIR", action="append", default=[], help="another folder with plugins"
+    )
+    serve.add_argument(
+        "--no-builtin", action="store_true", help="do not offer the tools now and calculate"
+    )
+
+    new = command("new", "develop:new", "Start a plugin from a template.")
+    new.add_argument("name", nargs="?", help="what the tool is called, such as read_note")
+    new.add_argument("--template", "-t", default="basic", help="which one (without a name: a list)")
+    new.add_argument("--test", action="store_true", help="also write a test")
+
+    check = command("check", "develop:check", "Load plugins and point out what could be better.")
+    check.add_argument("plugins", nargs="*", metavar="PLUGIN", help="names or files (default: all)")
+
+    call = command("call", "develop:call", "Use a tool, the way a language model does.")
+    call.add_argument("tool")
+    call.add_argument("arguments", nargs="*", metavar="NAME=VALUE")
+    call.add_argument("--json", metavar="OBJECT", help="all arguments as a JSON object")
+    call.add_argument("--raw", action="store_true", help="show the whole result as JSON")
+
+    tools = command("tools", "develop:tools", "List all tools.")
+    tools.add_argument("--json", action="store_true", help="show the complete definitions")
+
+    enable = command("enable", "develop:enable", "Offer a tool again.")
+    disable = command("disable", "develop:disable", "Hide a tool from language models.")
+    for switch in (enable, disable):
+        switch.add_argument("tool")
+    return parser
+
+
+def _lazy(target: str) -> Any:
+    """Import what a command needs when it runs."""
+    module, _, name = target.partition(":")
+
+    def run(options: argparse.Namespace) -> int:
+        from importlib import import_module
+
+        code: int = getattr(import_module(f"{__name__}.{module}"), name)(options)
+        return code
+
+    return run

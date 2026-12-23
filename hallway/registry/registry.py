@@ -211,8 +211,19 @@ class Registry:
             changed = self._rebuild()
         self._announce(changed)
 
-    def restore(self, source: str, fingerprint: str, *, priority: int = 0) -> bool:
-        """Publish what is stored for ``source``, if it is still up to date."""
+    def restore(
+        self,
+        source: str,
+        fingerprint: str,
+        *,
+        priority: int = 0,
+        bind: Callable[[dict[str, Any], list[Entry]], object] | None = None,
+    ) -> bool:
+        """Publish what is stored for ``source``, if it is still up to date.
+
+        ``bind(info, entries)`` can set the ``target`` of the entries, which is
+        not stored, before anybody sees them.
+        """
         with self._lock:
             self.open()
             stored = self.store.load(source, fingerprint)
@@ -225,6 +236,8 @@ class Registry:
                 entry.source = source
                 entry._adopt(record)
                 entries.append(entry)
+            if bind is not None:
+                bind(info, entries)
             self._sources[source] = Source(source, tuple(entries), fingerprint, info, priority)
             changed = self._rebuild()
         self._announce(changed)
@@ -375,6 +388,11 @@ class Registry:
 
     name = "registry"
 
+    @property
+    def server(self) -> Server | None:
+        """The server that this registry is mounted on."""
+        return self._server
+
     def install(self, server: Server) -> None:
         """Called by :meth:`Server.mount`."""
         if self._server is not None:
@@ -391,10 +409,13 @@ class Registry:
         self.open()
         for folder in self._folders:
             folder.forget()
+            folder.start(self)
         self.refresh(force=True)
         self._interest_changed()
 
     def stop(self) -> None:
+        for folder in self._folders:
+            folder.stop()
         with self._lock:
             if self._is_open and self._instance in self.store.servers():
                 self.store.set_server(self._instance, None)
@@ -402,12 +423,15 @@ class Registry:
         self._interest_changed()
 
     def _server_event(self, event: str, data: dict[str, Any]) -> None:
-        if event == "state" and data["state"] == "running" and self._server is not None:
+        server = self._server
+        if event != "state" or data["state"] != "running" or server is None:
+            return
+        if server.transports:  # otherwise it only serves the program it is part of
             from .servers import announce
 
             with self._lock:
                 if self._is_open:
-                    announce(self.store, self._instance, self._server)
+                    announce(self.store, self._instance, server)
 
     def _interest_changed(self) -> None:
         """Watch the folders only while there is a client to tell."""

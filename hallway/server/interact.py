@@ -13,6 +13,7 @@ direction. Handlers use one call, :func:`ask`, for both.
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from ..errors import InputRequired, RpcError
@@ -52,10 +53,13 @@ def ask(ctx: RequestContext, requests: dict[str, dict[str, Any]]) -> dict[str, d
         _require_support(ctx, request)
     collected = {}
     for key, request in requests.items():
-        answer = ctx.connection.request(
-            request["method"], request.get("params"), sink=ctx.sink, cancel=ctx.cancel
+        params = request.get("params")
+        if params is not None and params.get("mode") == "url":
+            # Only the protocol of 2025-11-25 has this field, and demands it.
+            params = {**params, "elicitationId": os.urandom(8).hex()}
+        collected[key] = ctx.connection.request(
+            request["method"], params, sink=ctx.sink, cancel=ctx.cancel
         )
-        collected[key] = answer
     return collected
 
 
@@ -120,11 +124,18 @@ def _require_support(ctx: RequestContext, request: dict[str, Any]) -> None:
         mode = (request.get("params") or {}).get("mode", "form")
     if ctx.client_supports(capability, mode):
         return
-    wanted: dict[str, Any] = {capability: {mode: {}} if mode == "url" else {}}
     message = f"The client does not support {capability}, which this request needs"
-    if ctx.modern:
-        raise RpcError(jsonrpc.MISSING_CLIENT_CAPABILITY, message, {"requiredCapabilities": wanted})
-    raise RpcError(jsonrpc.INVALID_REQUEST, message)
+    raise missing_capability(ctx, message, capability, {mode: {}} if mode == "url" else {})
+
+
+def missing_capability(
+    ctx: RequestContext, message: str, capability: str, details: dict[str, Any] | None = None
+) -> RpcError:
+    """The error for a request that needs what the client cannot do."""
+    if not ctx.modern:
+        return RpcError(jsonrpc.INVALID_REQUEST, message)
+    required = {"requiredCapabilities": {capability: details or {}}}
+    return RpcError(jsonrpc.MISSING_CLIENT_CAPABILITY, message, required)
 
 
 # -- signed state --------------------------------------------------------

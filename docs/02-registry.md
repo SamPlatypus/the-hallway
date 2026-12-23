@@ -106,6 +106,7 @@ back-references and look-behind, which cannot be matched that way.
 
 **Running servers are found without a heartbeat.** The record of a server that was
 killed is recognised by its process id and start time, and removed by whoever looks next.
+A server without a transport is not listed, because only its own program can use it.
 
 ## Limits
 
@@ -159,8 +160,10 @@ but clients never see it. `target` holds the function that does the work, and is
 stored.
 
 **Find definitions in files of any kind:** `registry.add_folder(Folder(path, load,
-suffix=".json"))`, where `load(path)` returns the entries of one file and a dict of facts
-to remember about it.
+suffix=".json"))`, where `load(path, fingerprint)` returns the entries of one file and a
+dict of facts to remember about it. Override `Folder.bind` to set the `target` of entries
+that were remembered. Files whose name starts with an underscore define nothing; they are
+there for the others to use.
 
 **Switch something off:** `registry.set_enabled("tool", "search", False)`. This is
 remembered and also reaches other processes that use the same file.

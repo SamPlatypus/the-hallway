@@ -198,6 +198,18 @@ sys.exit(server.run())
         with self.assertRaises(ClientError):
             Client.stdio([sys.executable, "-c", "pass"], timeout=5).connect()
 
+    def test_client_before_and_after_the_connection(self):
+        client = Client.stdio(python_command(SERVER))
+        for action in (client.ping, lambda: client.listen(tools=True)):
+            with self.assertRaisesRegex(ClientError, "not connected"):
+                action()
+        with client:
+            client.ping()
+            with self.assertRaisesRegex(ClientError, "connected already"):
+                client.connect()
+        with self.assertRaisesRegex(ClientError, "was closed"):
+            client.connect()
+
     def test_client_talks_to_an_old_server(self):
         old = """
 import json, sys

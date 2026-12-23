@@ -522,10 +522,12 @@ class ProgressAndLogs(Wire):
         self.connection(server)
         request = modern(1, "x/run")
         request["params"]["_meta"]["progressToken"] = 0
-        *_, final = self.ask(request, 3)
+        *_, final = self.ask(request, 7)
         sent = final["result"]["sent"]
-        self.assertTrue(sent[0] and sent[-1])  # the first and the finishing one
-        self.assertEqual(sum(sent), 2)
+        # A few may follow each other closely, and the last one is never lost.
+        self.assertEqual(
+            [number for number, was in enumerate(sent, 1) if was], [1, 2, 3, 4, 5, 100]
+        )
 
     def test_logs_only_on_request(self):
         def run(ctx, params):

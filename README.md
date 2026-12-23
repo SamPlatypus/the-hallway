@@ -17,11 +17,25 @@ The framework is built in seven stages. Each has its own document.
 | --- | --- | --- |
 | 1. [Foundation](docs/01-foundation.md) | JSON-RPC, stdio, Unix socket and HTTP transports, life cycle, client | done |
 | 2. [Registry](docs/02-registry.md) | SQLite registry, discovery, versioned schemas | done |
-| 3. Tool system | Tools, sandbox, hot reload, templates | |
+| 3. [Tool system](docs/03-tools.md) | Tools, sandbox, hot reload, templates, the `hallway` command | done |
 | 4. Resource system | Files, databases, URI templates | |
 | 5. Prompt system | Templates, context injection, chaining | |
 | 6. Mobile adaptation | Paths, battery and memory, background service | |
 | 7. Integration layer | Embedding, events, connectors, llama.cpp chat | |
+
+## A first tool
+
+Until there is a package to install, clone this repository and run the commands inside it.
+
+```
+python -m hallway new word_count
+python -m hallway call word_count text="one two three"
+python -m hallway serve
+```
+
+The first command writes `~/.hallway/plugins/word_count.py`, an ordinary Python function.
+The last one serves it to an MCP client; [Tool system](docs/03-tools.md) shows how to
+connect llama.cpp.
 
 ## Tests
 

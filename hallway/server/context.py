@@ -8,6 +8,7 @@ import time
 from .. import log
 from ..errors import RpcError
 from ..protocol import jsonrpc, versions
+from ..throttle import Throttle
 from .cancel import CancelToken
 
 TYPE_CHECKING = False
@@ -33,7 +34,7 @@ class RequestContext:
     __slots__ = (
         "_finished",
         "_lock",
-        "_progress_at",
+        "_progress_throttle",
         "_progress_value",
         "cancel",
         "client_capabilities",
@@ -84,7 +85,7 @@ class RequestContext:
         self._lock = threading.Lock()
         self._finished = False
         self._progress_value: float | None = None
-        self._progress_at = 0.0
+        self._progress_throttle: Throttle | None = None
 
     # -- facts about the client ------------------------------------------
 
@@ -139,14 +140,14 @@ class RequestContext:
         """
         if self.progress_token is None:
             return False
-        now = time.monotonic()
         with self._lock:
             previous = self._progress_value
             if self._finished or (previous is not None and not progress > previous):
                 return False
+            if self._progress_throttle is None:
+                self._progress_throttle = Throttle(self.server.limits.progress_interval)
             done = total is not None and progress >= total
-            too_soon = now - self._progress_at < self.server.limits.progress_interval
-            if previous is not None and too_soon and not done:
+            if not self._progress_throttle.allows() and not done:
                 return False
             params: dict[str, Any] = {"progressToken": self.progress_token, "progress": progress}
             if total is not None:
@@ -155,7 +156,6 @@ class RequestContext:
                 params["message"] = message
             payload = jsonrpc.encode(jsonrpc.notification("notifications/progress", params))
             self._progress_value = progress
-            self._progress_at = now
             return self.sink.send(payload, jsonrpc.NOTIFICATION, droppable=True)
 
     def log(self, level: str, data: Any, logger: str | None = None) -> bool:

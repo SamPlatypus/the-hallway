@@ -27,6 +27,7 @@ _log = log.get("client")
 
 #: A server that keeps asking for input is given up on after this many rounds.
 MAX_ROUNDS = 10
+_NOT_CONNECTED = "the client is not connected; call connect() or use it in a with statement"
 
 
 class ClientError(HallwayError):
@@ -79,6 +80,7 @@ class Client:
         timeout: float = 60.0,
         protocol: str = "auto",
         on_elicit: Answer | None = None,
+        on_url: Answer | None = None,
         on_sample: Answer | None = None,
         roots: Sequence[dict[str, Any]] | None = None,
         on_log: Callable[[dict[str, Any]], object] | None = None,
@@ -87,10 +89,11 @@ class Client:
     ) -> None:
         """
         ``protocol`` is ``"auto"``, ``"modern"``, ``"legacy"`` or an exact
-        version. ``on_elicit`` and ``on_sample`` answer questions the server
-        has for the user or a model; without them the server is told that this
-        client cannot answer. ``on_change(method, params)`` receives change
-        notifications from legacy servers; for modern ones use :meth:`listen`.
+        version. ``on_elicit`` lets the user fill in a form, ``on_url`` lets
+        them open a page, and ``on_sample`` lets a model answer. Without them,
+        the server is told that this client cannot do that.
+        ``on_change(method, params)`` receives change notifications from legacy
+        servers; for modern ones use :meth:`listen`.
         """
         self._link = link
         self._name = name
@@ -98,6 +101,7 @@ class Client:
         self._timeout = timeout
         self._protocol = protocol
         self._on_elicit = on_elicit
+        self._on_url = on_url
         self._on_sample = on_sample
         self._roots = list(roots) if roots is not None else None
         self._on_log = on_log
@@ -108,7 +112,8 @@ class Client:
         self._calls: dict[tuple[bool, str | int], _Call] = {}
         self._subscriptions: dict[tuple[bool, str | int], Subscription] = {}
         self._param_headers: dict[str, dict[str, tuple[str, ...]]] = {}
-        self._closed: str | None = None
+        #: Why this client cannot be used now.
+        self._closed: str | None = _NOT_CONNECTED
         self.era = versions.MODERN
         self.protocol_version = versions.LATEST_MODERN
         self.server_info: dict[str, Any] = {}
@@ -168,7 +173,14 @@ class Client:
 
     def connect(self) -> Client:
         """Open the connection and agree on a protocol version."""
-        self._link.open()
+        if self._closed is not _NOT_CONNECTED:
+            raise ClientError(self._closed or "the client is connected already")
+        self._closed = None
+        try:
+            self._link.open()
+        except BaseException:
+            self._closed = _NOT_CONNECTED
+            raise
         try:
             self._negotiate()
         except BaseException:
@@ -246,8 +258,10 @@ class Client:
 
     def _own_capabilities(self) -> dict[str, Any]:
         capabilities: dict[str, Any] = {}
-        if self._on_elicit is not None:
-            capabilities["elicitation"] = {"form": {}}
+        modes = (("form", self._on_elicit), ("url", self._on_url))
+        elicitation: dict[str, Any] = {name: {} for name, answer in modes if answer is not None}
+        if elicitation:
+            capabilities["elicitation"] = elicitation
         if self._on_sample is not None:
             capabilities["sampling"] = {}
         if self._roots is not None:
@@ -583,8 +597,10 @@ class Client:
     def _answer(self, request: dict[str, Any]) -> dict[str, Any]:
         method = request.get("method")
         params = request.get("params") or {}
-        if method == "elicitation/create" and self._on_elicit is not None:
-            return self._on_elicit(params)
+        if method == "elicitation/create":
+            answer = self._on_url if params.get("mode") == "url" else self._on_elicit
+            if answer is not None:
+                return answer(params)
         if method == "sampling/createMessage" and self._on_sample is not None:
             return self._on_sample(params)
         if method == "roots/list" and self._roots is not None:

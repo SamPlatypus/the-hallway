@@ -1,0 +1,87 @@
+"""What tools, resources and prompts have in common."""
+
+from __future__ import annotations
+
+from ..errors import ToolError
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import ModuleType
+    from typing import Any
+
+    from .context import Context
+
+#: Where decorators leave their mark on a function.
+MARK = "__hallway__"
+
+
+class Item:
+    """Something a plugin or an application offers."""
+
+    kind = ""
+
+    @property
+    def key(self) -> str:
+        """Identifies the item among those of its kind."""
+        raise NotImplementedError
+
+    def definition(self) -> dict[str, Any]:
+        """What clients are told, in the form of the latest protocol version."""
+        raise NotImplementedError
+
+    def extra(self) -> dict[str, Any]:
+        """What the server needs to know but clients do not. Must be JSON."""
+        return {}
+
+    def handle(self, params: dict[str, Any], context: Context) -> dict[str, Any]:
+        """Do the work and return a result in the form of the protocol."""
+        raise NotImplementedError
+
+
+def mark(function: Any, item: Item) -> None:
+    """Attach an item to a function, which stays an ordinary function."""
+    others = (o for o in getattr(function, MARK, ()) if (o.kind, o.key) != (item.kind, item.key))
+    setattr(function, MARK, (*others, item))
+
+
+def items_of(thing: Any) -> list[Item]:
+    """The items that something stands for: an item, a class or a function."""
+    if isinstance(thing, Item):
+        return [thing]
+    if isinstance(thing, type) and issubclass(thing, Item):
+        return [thing()]
+    return list(getattr(thing, MARK, ()))
+
+
+def describe(item: Item) -> dict[str, Any]:
+    """All that the server has to know about an item, as JSON."""
+    try:
+        definition = item.definition()
+    except Exception as exc:
+        raise ToolError(f"{item.kind} {item.key}: {exc}") from exc
+    return {"kind": item.kind, "definition": definition, "extra": item.extra()}
+
+
+def collect(module: ModuleType) -> list[Item]:
+    """Everything that a module offers, in the order of its definition.
+
+    That is what is visible in it and does not start with an underscore. It may
+    also be imported from elsewhere, except for classes, because those are
+    usually imported in order to derive from them. ``abstract = True`` hides a
+    class that only serves as a base.
+    """
+    found: list[Item] = []
+    classes: list[Callable[[], Item]] = []
+    for name, thing in list(vars(module).items()):
+        if name.startswith("_"):
+            continue
+        if isinstance(thing, type):
+            own = thing.__module__ == module.__name__
+            if own and issubclass(thing, Item) and not vars(thing).get("abstract", False):
+                classes.append(thing)
+        else:
+            found += [item for item in items_of(thing) if item not in found]
+    # A class stands for itself unless the module has made an object of it.
+    made = {type(item) for item in found}
+    return found + [cls() for cls in classes if cls not in made]

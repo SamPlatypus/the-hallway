@@ -100,7 +100,8 @@ browsers do not send those across sites without asking first.
 
 **Slow clients cost little memory.** Responses are never dropped, but progress and
 log messages are when a client falls behind, and repeated change notifications
-are merged.
+are merged. A tool that reports its progress in a tight loop is slowed down to ten
+messages per second; short bursts and the final message always arrive.
 
 **Questions to the user need no memory.** In the modern protocol a tool that needs
 input returns `input_required`, and the client repeats the call with the answers.
@@ -211,7 +212,7 @@ with Client.unix("~/server.sock") as client:  # or .stdio([...]), .http(url, tok
 ```
 
 It prefers the modern protocol, falls back to `initialize`, answers the server's
-questions through `on_elicit`, `on_sample` and `roots`, and raises `ClientError`
+questions through `on_elicit`, `on_url`, `on_sample` and `roots`, and raises `ClientError`
 for every kind of connection problem and `RpcError` for errors the server reports.
 
 ## Tests

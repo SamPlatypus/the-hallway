@@ -9,7 +9,7 @@ import unittest
 from .support import ROOT, python_command
 
 #: Documents whose examples can be run one after the other in one program.
-RUNNABLE = ("02-registry.md",)
+RUNNABLE = ("02-registry.md", "03-tools.md")
 
 
 class Examples(unittest.TestCase):

@@ -7,7 +7,14 @@ import threading
 import time
 
 from .. import __version__, log
-from ..errors import ConfigError, InputRequired, LifecycleError, RequestCancelled, RpcError
+from ..errors import (
+    CannotAsk,
+    ConfigError,
+    InputRequired,
+    LifecycleError,
+    RequestCancelled,
+    RpcError,
+)
 from ..protocol import jsonrpc, versions
 from . import lifecycle
 from .connection import LegacySession, busy
@@ -84,7 +91,8 @@ class Limits:
         self.client_reply_seconds = client_reply_seconds
         #: How long the answer to ``input_required`` stays acceptable.
         self.input_ttl = input_ttl
-        #: Shortest time between two progress messages of one request.
+        #: Average time between two progress messages of one request. A few may
+        #: follow each other more closely.
         self.progress_interval = progress_interval
         for name in self.__slots__:
             if getattr(self, name) < 0:
@@ -490,6 +498,10 @@ class Server:
                 ctx.fail(exc)
         except RpcError as exc:
             ctx.fail(exc)
+        except CannotAsk as exc:
+            from . import interact
+
+            ctx.fail(interact.missing_capability(ctx, str(exc), exc.capability))
         except RequestCancelled:
             # If the client cancelled, the request is finished already and
             # this has no effect. Otherwise the server itself cancelled it.

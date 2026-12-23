@@ -11,28 +11,69 @@ __version__ = "0.1.0"
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from .app import Hallway as Hallway
+    from .client import Client as Client, ClientError as ClientError
     from .errors import (
         ConfigError as ConfigError,
         HallwayError as HallwayError,
         LifecycleError as LifecycleError,
         RpcError as RpcError,
+        ToolError as ToolError,
     )
+    from .kit.content import (
+        Audio as Audio,
+        Embedded as Embedded,
+        Image as Image,
+        Link as Link,
+        Result as Result,
+        Text as Text,
+    )
+    from .kit.context import Context as Context
+    from .kit.hints import Field as Field
     from .registry.definitions import DefinitionError as DefinitionError
     from .registry.folder import Folder as Folder
     from .registry.registry import Entry as Entry, Registry as Registry
+    from .sandbox.plugins import PluginFolder as PluginFolder
+    from .sandbox.pool import Sandbox as Sandbox, SandboxLimits as SandboxLimits
     from .server.core import Limits as Limits, Server as Server
+    from .tools.feature import Tools as Tools
+    from .tools.tool import Tool as Tool, tool as tool
+    from .transport.http import HttpTransport as HttpTransport
+    from .transport.stdio import StdioTransport as StdioTransport
+    from .transport.unix import UnixTransport as UnixTransport
 
 _EXPORTS = {
+    "Audio": "hallway.kit.content",
+    "Client": "hallway.client",
+    "ClientError": "hallway.client",
     "ConfigError": "hallway.errors",
+    "Context": "hallway.kit.context",
     "DefinitionError": "hallway.registry.definitions",
+    "Embedded": "hallway.kit.content",
     "Entry": "hallway.registry.registry",
+    "Field": "hallway.kit.hints",
     "Folder": "hallway.registry.folder",
+    "Hallway": "hallway.app",
     "HallwayError": "hallway.errors",
+    "HttpTransport": "hallway.transport.http",
+    "Image": "hallway.kit.content",
     "LifecycleError": "hallway.errors",
     "Limits": "hallway.server.core",
+    "Link": "hallway.kit.content",
+    "PluginFolder": "hallway.sandbox.plugins",
     "Registry": "hallway.registry.registry",
+    "Result": "hallway.kit.content",
     "RpcError": "hallway.errors",
+    "Sandbox": "hallway.sandbox.pool",
+    "SandboxLimits": "hallway.sandbox.pool",
     "Server": "hallway.server.core",
+    "StdioTransport": "hallway.transport.stdio",
+    "Text": "hallway.kit.content",
+    "Tool": "hallway.tools.tool",
+    "ToolError": "hallway.errors",
+    "Tools": "hallway.tools.feature",
+    "UnixTransport": "hallway.transport.unix",
+    "tool": "hallway.tools.tool",
 }
 
 __all__ = ["__version__", *_EXPORTS]  # noqa: PLE0604

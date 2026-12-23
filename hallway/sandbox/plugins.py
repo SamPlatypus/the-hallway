@@ -1,0 +1,135 @@
+"""A folder of plugins: Python files that offer tools, resources and prompts."""
+
+from __future__ import annotations
+
+import os
+
+from .. import log
+from ..errors import Unavailable
+from ..kit.inline import abilities, client_name
+from ..registry.definitions import KINDS
+from ..registry.folder import Folder
+from ..registry.registry import Entry
+from .needs import Needs, expand
+from .pool import Plugin, Sandbox
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+
+    from ..registry.registry import Registry
+    from ..server.context import RequestContext
+
+_log = log.get("plugins")
+
+
+class PluginFolder(Folder):
+    """Publishes what the plugins in a directory define. Runs them in a sandbox.
+
+    Add it to a registry with :meth:`Registry.add_folder`. ``data`` is where
+    each plugin gets a directory for its own files.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        data: str | None = None,
+        sandbox: Sandbox | None = None,
+        priority: int = 10,
+        resolve: Callable[[str], str] = expand,
+    ) -> None:
+        super().__init__(path, self._load, priority=priority)
+        self.data = expand(data) if data else os.path.join(self.path, ".data")
+        self.sandbox = sandbox or Sandbox()
+        #: Turns a path in ``NEEDS`` into one of the file system.
+        self.resolve = resolve
+        self.registry: Registry | None = None
+
+    def start(self, registry: Registry) -> None:
+        self.registry = registry
+        self.sandbox.start(registry.server)
+
+    def stop(self) -> None:
+        self.sandbox.stop()
+
+    def plugin(self, path: str, fingerprint: str, needs: Any) -> Plugin:
+        return _FolderPlugin(self, path, fingerprint, Needs(needs))
+
+    def _load(self, path: str, fingerprint: str) -> tuple[list[Entry], dict[str, Any]]:
+        from ..kit.loader import read_needs
+
+        plugin = self.plugin(path, fingerprint, read_needs(path))
+        entries = [
+            Entry(item["kind"], item["definition"], extra=item["extra"])
+            for item in self.sandbox.load(plugin)["items"]
+        ]
+        if not entries:
+            _log.warning("%s offers nothing; is there an @tool missing?", plugin.label)
+        rights = plugin.needs.describe()
+        _log.info("%s may %s", plugin.label, "; ".join(rights) or "only use its own folder")
+        info = {"needs": plugin.needs.to_dict()}
+        self.bind(path, fingerprint, info, entries)
+        return entries, info
+
+    def bind(self, path: str, fingerprint: str, info: dict[str, Any], entries: list[Entry]) -> None:
+        plugin = self.plugin(path, fingerprint, info["needs"])
+        for entry in entries:
+            entry.target = PluginTarget(self.sandbox, plugin, entry)
+
+
+class _FolderPlugin(Plugin):
+    def __init__(self, folder: PluginFolder, path: str, fingerprint: str, needs: Needs) -> None:
+        name = os.path.splitext(os.path.basename(path))[0]
+        super().__init__(path, fingerprint, needs, os.path.join(folder.data, name))
+        self._folder = folder
+
+    def _source_error(self) -> str | None:
+        registry = self._folder.registry
+        source = None if registry is None else registry.source(self.path)
+        if source is None or source.fingerprint != self.fingerprint:
+            return None
+        return source.error
+
+    def check(self) -> None:
+        if self._folder.fingerprint(self.path) != self.fingerprint:
+            # What the client knows about the tool may not be true any more.
+            error = self._source_error()
+            raise Unavailable(
+                f"{self.label} has a mistake: {error}"
+                if error
+                else f"{self.label} has just changed; try again"
+            )
+
+    def is_last_good(self) -> bool:
+        return self._source_error() is not None
+
+    def resolved_needs(self) -> dict[str, Any]:
+        return self.needs.resolved(self._folder.resolve)
+
+
+class PluginTarget:
+    """Carries out the calls for one tool, resource or prompt of a plugin."""
+
+    __slots__ = ("_key", "_kind", "_sandbox", "_seconds", "plugin")
+
+    def __init__(self, sandbox: Sandbox, plugin: Plugin, entry: Entry) -> None:
+        self.plugin = plugin
+        self._sandbox = sandbox
+        self._kind = entry.kind
+        self._key: str = entry.definition.get(KINDS[entry.kind].key, "")
+        self._seconds: float | None = (
+            entry.extra.get("timeout", sandbox.limits.call_seconds) or None
+        )
+
+    def serve(self, params: dict[str, Any], request: RequestContext) -> dict[str, Any]:
+        message = {
+            "kind": self._kind,
+            "key": self._key,
+            "params": params,
+            "seconds": self._seconds,
+            "abilities": sorted(abilities(request)),
+            "client": client_name(request),
+        }
+        return self._sandbox.call(self.plugin, message, request)

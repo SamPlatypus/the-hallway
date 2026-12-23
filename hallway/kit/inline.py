@@ -1,0 +1,240 @@
+"""Running items inside the server's own process.
+
+That is how an application offers its own functions. They are trusted and can
+use everything the application has. In return, nothing protects the server from
+them: a call that takes too long is answered, but its thread cannot be stopped.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from .. import log
+from ..errors import ControlFlow, NoAnswer, RequestCancelled, RpcError, ToolError
+from ..registry.registry import Entry
+from .context import Context, ContextLink
+from .failure import duration, explain, trace
+from .item import items_of
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any, TypeVar
+
+    from ..registry.registry import Registry
+    from ..server.cancel import CancelToken
+    from ..server.context import RequestContext
+    from .item import Item
+
+    Result = TypeVar("Result")
+
+_log = log.get("app")
+
+#: How many calls of one item may hang before it is not called any more.
+_MAX_HANGING = 3
+#: How often to look whether the user has answered.
+_ASKING_SECONDS = 1.0
+
+
+def abilities(request: RequestContext) -> frozenset[str]:
+    """What the client can be asked for."""
+    wanted = (("elicitation", "form"), ("sampling", None), ("roots", None))
+    return frozenset(name for name, mode in wanted if request.client_supports(name, mode))
+
+
+def client_name(request: RequestContext) -> str:
+    return str((request.client_info or {}).get("name", ""))
+
+
+class RequestLink(ContextLink):
+    """Connects a :class:`Context` with a request in the same process."""
+
+    def __init__(
+        self, request: RequestContext, name: str, data_dir: str, seconds: float | None
+    ) -> None:
+        self._request = request
+        self._name = name
+        self.abilities = abilities(request)
+        self.client = client_name(request)
+        self.data_dir = data_dir
+        self.deadline = None if seconds is None else time.monotonic() + seconds
+
+    def _continue(self) -> None:
+        self._request.cancel.raise_if_cancelled()
+        if self.ended:
+            raise RequestCancelled("the time is up")
+
+    def progress(self, done: float, total: float | None, message: str | None) -> None:
+        self._continue()
+        self._request.progress(done, total, message)
+
+    def log(self, level: str, data: Any) -> None:
+        from .content import plain
+
+        self._continue()
+        self._request.log(level, plain(data), self._name)
+
+    def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        self._continue()
+        asked = time.monotonic()
+        self.asking = True
+        try:
+            return self._request.ask_client(requests)
+        except NoAnswer as exc:
+            raise ToolError(exc.message) from None  # the tool may do without
+        finally:
+            # While the user thinks, the time does not count.
+            if self.deadline is not None:
+                self.deadline += time.monotonic() - asked
+            self.asking = False  # not earlier, or the time would seem to be up
+
+
+def run_with_limit(
+    work: Callable[[], Result],
+    link: ContextLink,
+    cancel: CancelToken | None,
+    abandon: Callable[[threading.Thread], object],
+) -> Result | None:
+    """Do ``work`` in a thread of its own, but wait only until the deadline.
+
+    Returns None if the time is up. ``abandon`` is then called with the thread,
+    as well as after a cancellation, because nobody waits for it any more.
+    """
+    results: list[Result] = []
+    errors: list[BaseException] = []
+    done = threading.Event()
+
+    def body() -> None:
+        try:
+            results.append(work())
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=body, name="hallway-call", daemon=True)
+    thread.start()
+    remove = None if cancel is None else cancel.on_cancel(done.set)
+    try:
+        while True:
+            # The deadline moves while the user is being asked something.
+            left = None if link.deadline is None else link.deadline - time.monotonic()
+            if left is not None and link.asking:
+                left = max(left, _ASKING_SECONDS)
+            if done.wait(None if left is None else max(0.0, left)) or (left or 0) <= 0:
+                break
+    finally:
+        if remove is not None:
+            remove()
+    if errors:
+        raise errors[0]
+    if results:
+        return results[0]
+    link.ended = True
+    abandon(thread)
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    return None
+
+
+class InlineTarget:
+    """Carries out the calls for one item of the application."""
+
+    __slots__ = ("_data_dir", "_hanging", "_item", "_seconds")
+
+    def __init__(self, item: Item, *, data_dir: str = "", seconds: float | None = None) -> None:
+        self._item = item
+        self._data_dir = data_dir
+        self._seconds = item.extra().get("timeout", seconds) or None
+        self._hanging: list[threading.Thread] = []
+
+    def serve(self, params: dict[str, Any], request: RequestContext) -> dict[str, Any]:
+        item = self._item
+        self._hanging = [thread for thread in self._hanging if thread.is_alive()]
+        if len(self._hanging) >= _MAX_HANGING:
+            raise ToolError(f"{item.key} cannot be used, because earlier calls never ended.")
+        link = RequestLink(request, item.key, self._data_dir, self._seconds)
+        context = Context(link)
+        try:
+            if self._seconds is None:
+                return item.handle(params, context)
+            result = run_with_limit(
+                lambda: item.handle(params, context), link, request.cancel, self._hanging.append
+            )
+        except (ControlFlow, RpcError, ToolError):
+            raise
+        except BaseException as exc:
+            _log.warning("%s failed\n%s", item.key, trace(exc))
+            raise ToolError(explain(exc)) from None
+        if result is None:
+            raise ToolError(f"{item.key} took longer than {duration(self._seconds)}.")
+        return result
+
+
+class Shelf:
+    """What an application offers itself: one source in the registry."""
+
+    def __init__(self, registry: Registry, group: str, *, seconds: float | None) -> None:
+        self._registry = registry
+        self._group = group
+        self._seconds = seconds
+        self._items: dict[tuple[str, str], Item] = {}
+        self._targets: dict[tuple[str, str], InlineTarget] = {}
+        self._lock = threading.RLock()
+        self.data_dir = ""
+        self._is_published = False
+
+    def add(self, *things: Any) -> list[Item]:
+        """Offer functions, items or classes. Replaces what has the same name."""
+        items = []
+        for thing in things:
+            found = items_of(thing)
+            if not found:
+                raise TypeError(f"{thing!r} is neither a function nor something Hallway can use")
+            items += found
+        with self._lock:
+            before = dict(self._items), dict(self._targets)
+            for item in items:
+                self._items[item.kind, item.key] = item
+                self._targets.pop((item.kind, item.key), None)
+            try:
+                if self._is_published:
+                    self.publish()
+                else:
+                    self._entries()  # report mistakes where they are made
+            except BaseException:
+                self._items, self._targets = before
+                raise
+        return items
+
+    def remove(self, kind: str, key: str) -> bool:
+        with self._lock:
+            found = self._items.pop((kind, key), None) is not None
+            self._targets.pop((kind, key), None)
+            if found and self._is_published:
+                self.publish()
+            return found
+
+    def _entries(self) -> list[Entry]:
+        from ..registry import definitions
+
+        entries = []
+        for (kind, key), item in self._items.items():
+            definition = definitions.check(kind, item.definition())
+            target = self._targets.get((kind, key))
+            if target is None:
+                target = InlineTarget(item, data_dir=self.data_dir, seconds=self._seconds)
+                self._targets[kind, key] = target
+            entries.append(Entry(kind, definition, extra=item.extra(), target=target))
+        return entries
+
+    def publish(self) -> None:
+        """Make everything visible to clients. Happens when the server starts."""
+        with self._lock:
+            if not self._items and not self._is_published:
+                return
+            server = self._registry.server
+            name = server.name if server is not None else "app"
+            self._registry.publish(f"{name}/{self._group}", self._entries())
+            self._is_published = True
