@@ -17,7 +17,7 @@ import time
 from binascii import crc32
 
 from .. import __version__
-from ..errors import Unavailable
+from ..errors import HallwayError, Unavailable
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -124,7 +124,7 @@ class Folder:
             text = str(exc)
             if isinstance(exc, Unavailable):
                 self._try_again[path] = time.monotonic() + RETRY_SECONDS
-            else:
+            elif not isinstance(exc, HallwayError) or not text:
                 name = type(exc).__name__
                 text = f"{name}: {text}" if text else name
             registry.report_failure(path, text)

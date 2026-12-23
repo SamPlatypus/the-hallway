@@ -31,7 +31,7 @@ class MyToolConvert(_UnitTool):
 
     def run(
         self,
-        amount: float,
+        amount: Annotated[float, "The length, such as 5"],
         from_: Annotated[str, Field("The unit it is in, such as mi")],
         to: Annotated[str, Field("The unit wanted, such as km")],
     ) -> str:

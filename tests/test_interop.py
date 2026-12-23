@@ -25,6 +25,7 @@ try:
         CreateMessageResult,
         ElicitResult,
         ListRootsResult,
+        PromptReference,
         ResourceTemplateReference,
         Root,
         TextContent,
@@ -172,6 +173,37 @@ class OfficialClient(ServerCase):
             ref = ResourceTemplateReference(type="ref/resource", uri=template.uri_template)
             found = await client.complete(ref, {"name": "id", "value": "1"})
             self.assertEqual(found.completion.values, [])
+
+        self.with_client(use)
+
+    def test_prompts(self):
+        async def use(client):
+            listed = {prompt.name: prompt for prompt in (await client.list_prompts()).prompts}
+            arguments = listed["test_prompt_with_arguments"].arguments
+            self.assertEqual(
+                [(each.name, each.required) for each in arguments], [("arg1", True), ("arg2", True)]
+            )
+            result = await client.get_prompt(
+                "test_prompt_with_arguments", {"arg1": "x", "arg2": "y"}
+            )
+            [message] = result.messages
+            self.assertEqual(message.role, "user")
+            self.assertEqual(message.content.text, "Prompt with arguments: arg1='x', arg2='y'")
+            result = await client.get_prompt("test_prompt_with_image")
+            self.assertEqual([m.content.type for m in result.messages], ["image", "text"])
+            result = await client.get_prompt(
+                "test_prompt_with_embedded_resource", {"resourceUri": "test://a"}
+            )
+            self.assertEqual(str(result.messages[0].content.resource.uri), "test://a")
+            result = await client.get_prompt("test_input_required_result_prompt")
+            self.assertEqual(result.messages[0].content.text, "Use this context: Ada")
+            for name, given in (("lost", {}), ("test_prompt_with_arguments", {"arg1": "x"})):
+                with self.assertRaises(MCPError) as caught:
+                    await client.get_prompt(name, given)
+                self.assertEqual(caught.exception.error.code, -32602)
+            ref = PromptReference(type="ref/prompt", name="test_prompt_with_arguments")
+            found = await client.complete(ref, {"name": "arg1", "value": "par"})
+            self.assertEqual(found.completion.values, ["paris", "park", "party"])
 
         self.with_client(use)
 

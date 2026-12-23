@@ -200,6 +200,7 @@ class _Link(ContextLink):
         self._throttle = Throttle(_PROGRESS_INTERVAL)
         self.abilities = frozenset(message["abilities"])
         self.client = message["client"]
+        self.is_inner = message["inner"]
         self.data_dir = worker._data_dir
         if self._seconds is not None:
             self.deadline = time.monotonic() + self._seconds
@@ -217,19 +218,28 @@ class _Link(ContextLink):
         self._channel.send({"updated": uri})
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        # While the user thinks, the time does not count.
+        return self._request({"ask": requests})
+
+    def use(self, kind: str, key: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return self._request({"use": [kind, key, arguments]})
+
+    def _request(self, message: dict[str, Any]) -> dict[str, Any]:
+        """Let the server do something."""
         signal.alarm(0)
-        asked = time.monotonic()
-        self._channel.send({"ask": requests})
+        self._channel.send(message)
         reply = self._channel.receive()
         if reply is None:
             raise Stopped
         if self.deadline is not None:
-            self.deadline += time.monotonic() - asked
+            # The time that a person or a language model needs does not count.
+            self.deadline += reply.get("waited", 0.0)
         self._worker._arm(self._seconds)
         if "answer" in reply:
-            answer: dict[str, dict[str, Any]] = reply["answer"]
+            answer: dict[str, Any] = reply["answer"]
             return answer
         if "refused" in reply:
-            raise ToolError(reply["refused"])
+            text = reply["refused"]
+            if "missing" in reply:
+                raise CannotAsk(text, reply["missing"])
+            raise NotFound(text) if reply.get("absent") else ToolError(text)
         raise Suspended

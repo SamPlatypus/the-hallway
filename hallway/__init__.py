@@ -13,7 +13,9 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from .app import Hallway as Hallway
     from .client import Client as Client, ClientError as ClientError
+    from .device.model import LocalModel as LocalModel
     from .errors import (
+        CannotAsk as CannotAsk,
         ConfigError as ConfigError,
         HallwayError as HallwayError,
         LifecycleError as LifecycleError,
@@ -31,6 +33,16 @@ if TYPE_CHECKING:
     )
     from .kit.context import Context as Context
     from .kit.hints import Field as Field
+    from .kit.reply import Reply as Reply
+    from .prompts.feature import Prompts as Prompts
+    from .prompts.files import PromptFolder as PromptFolder
+    from .prompts.prompt import (
+        Assistant as Assistant,
+        Prompt as Prompt,
+        TextPrompt as TextPrompt,
+        User as User,
+        prompt as prompt,
+    )
     from .registry.definitions import DefinitionError as DefinitionError
     from .registry.folder import Folder as Folder
     from .registry.registry import Entry as Entry, Registry as Registry
@@ -46,7 +58,9 @@ if TYPE_CHECKING:
     from .transport.unix import UnixTransport as UnixTransport
 
 _EXPORTS = {
+    "Assistant": "hallway.prompts.prompt",
     "Audio": "hallway.kit.content",
+    "CannotAsk": "hallway.errors",
     "Client": "hallway.client",
     "ClientError": "hallway.client",
     "ConfigError": "hallway.errors",
@@ -63,9 +77,14 @@ _EXPORTS = {
     "LifecycleError": "hallway.errors",
     "Limits": "hallway.server.core",
     "Link": "hallway.kit.content",
+    "LocalModel": "hallway.device.model",
     "NotFound": "hallway.errors",
     "PluginFolder": "hallway.sandbox.plugins",
+    "Prompt": "hallway.prompts.prompt",
+    "PromptFolder": "hallway.prompts.files",
+    "Prompts": "hallway.prompts.feature",
     "Registry": "hallway.registry.registry",
+    "Reply": "hallway.kit.reply",
     "Resource": "hallway.resources.resource",
     "Resources": "hallway.resources.feature",
     "Result": "hallway.kit.content",
@@ -75,10 +94,13 @@ _EXPORTS = {
     "Server": "hallway.server.core",
     "StdioTransport": "hallway.transport.stdio",
     "Text": "hallway.kit.content",
+    "TextPrompt": "hallway.prompts.prompt",
     "Tool": "hallway.tools.tool",
     "ToolError": "hallway.errors",
     "Tools": "hallway.tools.feature",
     "UnixTransport": "hallway.transport.unix",
+    "User": "hallway.prompts.prompt",
+    "prompt": "hallway.prompts.prompt",
     "resource": "hallway.resources.resource",
     "tool": "hallway.tools.tool",
 }

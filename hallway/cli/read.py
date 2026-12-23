@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 def resources(options: argparse.Namespace) -> int:
     from ..kit.text import fold
 
-    app = open_app(options)
+    app = open_app(options, reports_failures=True)
     with app, app.client() as client:
         found = [*client.list_resources(), *client.list_resource_templates()]
         if options.json:

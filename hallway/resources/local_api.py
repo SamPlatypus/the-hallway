@@ -8,8 +8,7 @@ data, not out of the phone.
 
 from __future__ import annotations
 
-import socket
-
+from ..device.service import LocalService
 from ..errors import ConfigError, NotFound, ToolError
 from ..kit import mime
 from ..kit.content import Embedded
@@ -18,7 +17,6 @@ from .resource import Resource
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from typing import Any
 
 SECONDS = 10.0
 MAX_BYTES = 2_000_000
@@ -26,7 +24,7 @@ _MAX_REDIRECTS = 3
 _REDIRECTS = (301, 302, 303, 307, 308)
 
 
-class SharedApi:
+class SharedApi(LocalService):
     """A web service that clients may ask.
 
     ``endpoints`` are paths with descriptions, which clients can list. All other
@@ -45,28 +43,13 @@ class SharedApi:
         only_endpoints: bool = False,
         max_bytes: int = MAX_BYTES,
     ) -> None:
-        from urllib.parse import urlsplit
-
-        parts = urlsplit(url if "//" in url else f"http://{url}")
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ConfigError(f"{url} is not the address of a web service")
-        if parts.username or parts.query or parts.fragment:
-            raise ConfigError(f"{url} must consist of a host and a path only")
+        super().__init__(name.lower(), url, headers)
         if not name or not all(letter.isalnum() or letter in "-._" for letter in name):
             raise ConfigError(f"{name!r} cannot be the name of a web service")
-        self.name = name.lower()
-        self.scheme = parts.scheme
-        self.host = parts.hostname
-        self.port = parts.port or (443 if parts.scheme == "https" else 80)
-        self.base = parts.path.rstrip("/")
         self.description = description
         self.endpoints = {path.lstrip("/"): text for path, text in (endpoints or {}).items()}
-        self.headers = dict(headers or {})
         self.only_endpoints = only_endpoints
         self.max_bytes = max_bytes
-
-    def __repr__(self) -> str:
-        return f"<{type(self).__name__} {self.name}: {self.scheme}://{self.host}:{self.port}>"
 
     def resources(self) -> list[Resource]:
         found: list[Resource] = [_Endpoint(self, *endpoint) for endpoint in self.endpoints.items()]
@@ -80,7 +63,7 @@ class SharedApi:
 
         target = f"{self.base}/{path}" + (f"?{query}" if query else "")
         for _ in range(_MAX_REDIRECTS + 1):
-            connection = self._connect(seconds)
+            connection = self.connect(seconds)
             try:
                 connection.request("GET", target, headers={"Accept": "*/*", **self.headers})
                 # An answer that is not read to its end has to be closed as well.
@@ -99,38 +82,10 @@ class SharedApi:
                 connection.close()
         raise ToolError(f"{self.name} redirects in circles")
 
-    def _connect(self, seconds: float) -> Any:
-        """Connect to a local address, whatever the name of the host stands for."""
-        import http.client
-        import ipaddress
-
-        try:
-            found = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ToolError(f"{self.name}: there is no host {self.host}") from exc
-        for *_, address in found:
-            if not ipaddress.ip_address(str(address[0]).partition("%")[0]).is_global:
-                break
-        else:
-            raise ToolError(f"{self.host} is in the internet. Only local services can be shared.")
-        if self.scheme == "https":
-            connection: http.client.HTTPConnection = http.client.HTTPSConnection(
-                self.host, self.port, timeout=seconds
-            )
-        else:
-            connection = http.client.HTTPConnection(self.host, self.port, timeout=seconds)
-        # Otherwise the name would be looked up again, maybe with another result.
-        chosen = str(address[0]), self.port
-        connection._create_connection = (  # type: ignore[attr-defined]
-            lambda _, *options, **more: socket.create_connection(chosen, *options, **more)
-        )
-        return connection
-
     def _redirected(self, target: str, location: str) -> str:
         from urllib.parse import urljoin, urlsplit
 
-        here = f"{self.scheme}://{self.host}:{self.port}"
-        parts = urlsplit(urljoin(here + target, location))
+        parts = urlsplit(urljoin(self.origin + target, location))
         port = parts.port or (443 if parts.scheme == "https" else 80)
         if (parts.scheme, parts.hostname, port) != (self.scheme, self.host, self.port):
             raise ToolError(f"{self.name} wants to redirect to another server")

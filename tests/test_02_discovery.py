@@ -166,7 +166,7 @@ class Folders(FolderCase):
         self.tools(registry)  # is not loaded again while it stays the same
         self.write("a.json", "bad name")
         self.assertEqual(self.tools(registry), ["one"])
-        self.assertIn("DefinitionError", registry.source(path).error)
+        self.assertIn('"bad name" does not match the pattern', registry.source(path).error)
         self.write("a.json", "one")
         self.assertEqual(self.tools(registry), ["one"])
         self.assertIsNone(registry.source(path).error)

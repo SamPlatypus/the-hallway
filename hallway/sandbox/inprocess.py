@@ -51,6 +51,29 @@ class Interrupted(ControlFlow):
     """Raised inside a plugin that has run out of time."""
 
 
+class _Link(RequestLink):
+    """What the server does for a plugin is not bound by what the plugin may do."""
+
+    def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        with _Unguarded():
+            return super().ask(requests)
+
+    def use(self, kind: str, key: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        with _Unguarded():
+            return super().use(kind, key, arguments)
+
+
+class _Unguarded:
+    """Takes the guard away from this thread for a moment."""
+
+    def __enter__(self) -> None:
+        self._guard = getattr(_active, "guard", None)
+        _active.guard = None
+
+    def __exit__(self, *_: object) -> None:
+        _active.guard = self._guard
+
+
 class InProcess:
     """Looks like a :class:`~hallway.sandbox.process.Process`, but is none."""
 
@@ -105,7 +128,14 @@ class InProcess:
         if item is None:
             raise ToolError(f"{message['key']} has just been removed.")
         seconds = message["seconds"]
-        link = RequestLink(request, self.label, self._data_dir, seconds)
+        link = _Link(
+            request,
+            self.label,
+            self._data_dir,
+            seconds,
+            harmless=message["harmless"],
+            needs=self.plugin.needs,
+        )
         context = Context(link)
         work = getattr(item, message["action"])
         try:

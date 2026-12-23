@@ -131,7 +131,7 @@ class Tool(Item):
         if parameters.context is not None:
             arguments[parameters.context] = context
         value = finish(self.run(**arguments))
-        return to_result(value, structured=output is not None)
+        return to_result(value, structured=output is not None, with_data=context.wants_data)
 
 
 class FunctionTool(Tool):

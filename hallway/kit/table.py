@@ -30,6 +30,35 @@ def to_csv(names: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
     return file.getvalue()
 
 
+def to_dicts(names: Sequence[str], rows: Iterable[Sequence[Any]]) -> list[dict[str, Any]]:
+    """Rows for a prompt or a program, each with the names of the columns."""
+    if len(set(names)) < len(names):
+        twice = next(name for name in names if names.count(name) > 1)
+        raise ToolError(f"Two columns are called {twice}. Give one another name: {twice} AS other")
+    return [dict(zip(names, map(_cell, row), strict=True)) for row in rows]
+
+
+def from_csv(text: str) -> list[dict[str, str]]:
+    """The rows of a CSV text, each with the names from its first line.
+
+    Raises :class:`ValueError` if it is none.
+    """
+    import csv
+    import io
+
+    text = text.lstrip("\ufeff")
+    first = text.partition("\n")[0]
+    # Office programs separate the cells with semicolons in many countries.
+    separator = max(",;\t", key=first.count)
+    try:
+        rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
+        names = [name.strip() for name in next(rows, [])]
+        # A line may have fewer cells than there are names, or more.
+        return [dict(zip(names, row)) for row in rows if row]  # noqa: B905
+    except csv.Error as exc:
+        raise ValueError(str(exc)) from None
+
+
 def to_text(
     names: Sequence[str], rows: Iterable[Sequence[Any]], limit: int, room: int
 ) -> tuple[str, int, bool]:

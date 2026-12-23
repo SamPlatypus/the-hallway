@@ -57,9 +57,13 @@ def ask(ctx: RequestContext, requests: dict[str, dict[str, Any]]) -> dict[str, d
         if params is not None and params.get("mode") == "url":
             # Only the protocol of 2025-11-25 has this field, and demands it.
             params = {**params, "elicitationId": os.urandom(8).hex()}
-        collected[key] = ctx.connection.request(
-            request["method"], params, sink=ctx.sink, cancel=ctx.cancel
-        )
+        ctx.clock.pause()
+        try:
+            collected[key] = ctx.connection.request(
+                request["method"], params, sink=ctx.sink, cancel=ctx.cancel
+            )
+        finally:
+            ctx.clock.resume()
     return collected
 
 
@@ -75,6 +79,7 @@ def known_answers(ctx: RequestContext) -> dict[str, dict[str, Any]]:
                 jsonrpc.INVALID_PARAMS, f"Invalid params: input response {key!r} must be an object"
             )
         answers[key] = response
+    answers.update(ctx.answers)
     return answers
 
 

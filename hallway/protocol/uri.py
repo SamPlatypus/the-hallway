@@ -64,6 +64,11 @@ def normalize(uri: str) -> str:
     return text if scheme is None else scheme[0].lower() + text[scheme.end() :]
 
 
+def has_scheme(text: str) -> bool:
+    """Whether a text begins like an address, and not like a path."""
+    return _SCHEME.match(text) is not None
+
+
 _IN_PATHS = UNRESERVED | frozenset("/!$&'()*+,;=:@")
 
 

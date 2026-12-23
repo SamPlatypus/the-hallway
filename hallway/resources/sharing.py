@@ -95,6 +95,7 @@ class Sharing:
         )
         if self._files is None:
             self._files = Files(keep=self._keep, max_text=self._max_text)
+            self._resources.short_names = self._files.address
         self._files.add(folder)
         self._resources.add(*folder.resources())
         # The descriptions contain the names of all folders.

@@ -10,6 +10,7 @@ from ..kit import content
 from ..kit.inline import Shelf
 from ..protocol import jsonrpc
 from ..registry import listing
+from ..server import inner
 from ..throttle import ClientThrottle
 from .checks import check_arguments, check_result
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from ..registry.registry import Entry, Registry
     from ..server.context import RequestContext
     from ..server.core import Server
+    from ..server.inner import InnerRequest
 
 _log = log.get("tools")
 
@@ -81,6 +83,7 @@ class Tools:
         listing.install(server, self.registry, "tool")
         server.method("tools/call", self._call, lane="heavy")
         server.param_headers = self._header_parameters
+        server.offers[inner.TOOL] = self._use
 
     def capabilities(self, era: str) -> dict[str, Any]:
         return {"tools": {"listChanged": True}}
@@ -116,15 +119,41 @@ class Tools:
             arguments = {}
         if not isinstance(arguments, dict):
             raise RpcError(jsonrpc.INVALID_PARAMS, 'Invalid params: "arguments" must be an object')
+        entry = self._find(name)
+        result = self._carry_out(entry, arguments, request, checks_rate=True)
+        return content.finish(result, request.protocol_version, self.max_text)
+
+    def _use(self, request: InnerRequest, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Call a tool on behalf of a prompt, a resource or another tool."""
+        entry = self._find(name)
+        if request.harmless and not entry.is_harmless:
+            raise ToolError(
+                f"{name} may change something, so it cannot be used here. If it only reads, its "
+                "author has to say so: @tool(read_only=True)"
+            )
+        return self._carry_out(entry, arguments, request, checks_rate=False)
+
+    def _find(self, name: str) -> Entry:
         self.registry.refresh()
         entry = self.registry.get("tool", name)
         if entry is None:
             raise RpcError(jsonrpc.INVALID_PARAMS, self._unknown(name))
+        return entry
+
+    def _carry_out(
+        self,
+        entry: Entry,
+        arguments: dict[str, Any],
+        request: RequestContext,
+        *,
+        checks_rate: bool,
+    ) -> dict[str, Any]:
         started = time.monotonic()
         try:
-            self._check_rate(request.principal)
+            if checks_rate:
+                self._check_rate(request.principal)
             arguments = check_arguments(entry, arguments, repair=self.repair)
-            result = entry.target.serve(arguments, request)
+            result: dict[str, Any] = entry.target.serve(arguments, request)
             check_result(entry, result)
         except ToolError as exc:
             if isinstance(exc, CannotAsk) and request.modern:
@@ -132,10 +161,10 @@ class Tools:
             result = content.error_result(str(exc))
         milliseconds = round((time.monotonic() - started) * 1000, 1)
         failed = bool(result.get("isError"))
-        _log.debug("%s %s in %.1f ms", name, "failed" if failed else "done", milliseconds)
+        _log.debug("%s %s in %.1f ms", entry.key, "failed" if failed else "done", milliseconds)
         if self._server is not None:
-            self._server.emit("tool", {"name": name, "failed": failed, "ms": milliseconds})
-        return content.finish(result, request.protocol_version, self.max_text)
+            self._server.emit("tool", {"name": entry.key, "failed": failed, "ms": milliseconds})
+        return result
 
     def _check_rate(self, client: str) -> None:
         pause = self._throttle.wait(client)

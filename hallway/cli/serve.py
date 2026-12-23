@@ -8,6 +8,7 @@ import sys
 from .. import log
 from ..app import Hallway
 from . import sharing
+from .terminal import local_model
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -23,7 +24,13 @@ def serve(options: argparse.Namespace) -> int:
         from ..transport.stdio import claim_standard_streams
 
         streams = claim_standard_streams()
-    app = Hallway(home=options.home or "", plugins=options.plugins, builtin=not options.no_builtin)
+    app = Hallway(
+        home=options.home or "",
+        plugins=options.plugins,
+        prompts=options.prompts,
+        model=local_model(options),
+        builtin=not options.no_builtin,
+    )
     home = app.home
     assert home is not None
     home.create()

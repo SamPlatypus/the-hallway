@@ -147,6 +147,31 @@ class AsResources(FilesCase):
         with self.assertRaises(RpcError):
             self.client_.read_resource("file:///etc/passwd")
 
+    def test_short_names(self):
+        def read(name):
+            [item] = self.client_.read_resource(name)
+            return item
+
+        dentist = from_path(self.notes) + "/dentist.md"
+        for name in ("notes/dentist.md", "Notes/dentist.md", f"{self.notes}/dentist.md"):
+            with self.subTest(name):
+                self.assertEqual(read(name)["uri"], dentist)
+        self.assertEqual(read("notes")["mimeType"], "inode/directory")
+        self.assertEqual(read("notes/lists/übung.txt")["text"], "eins\nzwei\n")
+        self.assertEqual(self.app.resources.address("notes/dentist.md"), dentist)
+        self.assertEqual(self.app.resources.address("device://battery"), "device://battery")
+        for name, problem in (
+            ("notes/none.txt", "There is no notes/none.txt"),
+            ("none.txt", "The path must begin with notes or work"),
+            ("notes/../work/todo.txt", "There is no notes/../work/todo.txt"),
+            ("notes/leak.txt", "is not in the folder notes"),
+            ("notes/.git/config", "is hidden"),
+            ("/etc/passwd", "is not in the folder notes"),  # there is a link to /etc
+            ("/usr/x", "There is no usr/x. The path must begin with"),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(RpcError, problem):
+                read(name)
+
     def test_only_files(self):
         os.mkfifo(os.path.join(self.notes, "pipe"))
         self.assertRefuses("/pipe", "is not a file", code=jsonrpc.INTERNAL_ERROR)

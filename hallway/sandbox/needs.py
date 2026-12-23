@@ -8,6 +8,9 @@ A plugin says so in a constant near the top of its file::
         "network": ["192.168.1.20"],             # or True for everything
         "programs": ["termux-battery-status"],   # or True for all
         "env": ["LAMP_TOKEN"],                   # environment variables
+        "resources": ["device://battery"],       # of this server, or "device://*"
+        "tools": ["list_files"],                 # of this server, or True for all
+        "prompts": ["persona"],
         "memory_mb": 512,
     }
 
@@ -20,12 +23,15 @@ from __future__ import annotations
 
 import os
 
+from ..errors import ToolError
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
-_KEYS = ("read", "write", "network", "programs", "env", "memory_mb")
+_USES = {"resource": "resources", "tool": "tools", "prompt": "prompts"}
+_KEYS = ("read", "write", "network", "programs", "env", *_USES.values(), "memory_mb")
 #: Python itself needs about 10 MB, and a plugin that needs more than the upper
 #: bound does not fit on a phone next to a language model.
 MIN_MEMORY_MB = 32
@@ -35,7 +41,17 @@ MAX_MEMORY_MB = 4096
 class Needs:
     """The checked content of ``NEEDS``."""
 
-    __slots__ = ("env", "memory_mb", "network", "programs", "read", "write")
+    __slots__ = _KEYS
+
+    env: list[str]
+    read: list[str]
+    write: list[str]
+    network: list[str] | bool
+    programs: list[str] | bool
+    resources: list[str] | bool
+    tools: list[str] | bool
+    prompts: list[str] | bool
+    memory_mb: int | None
 
     def __init__(self, raw: Any = None) -> None:
         raw = {} if raw is None else raw
@@ -49,6 +65,9 @@ class Needs:
         self.env = _names(raw, "env")
         self.network = _names_or_all(raw, "network")
         self.programs = _names_or_all(raw, "programs")
+        self.resources = _names_or_all(raw, "resources")
+        self.tools = _names_or_all(raw, "tools")
+        self.prompts = _names_or_all(raw, "prompts")
         memory = raw.get("memory_mb")
         if memory is not None and (
             type(memory) is not int or not MIN_MEMORY_MB <= memory <= MAX_MEMORY_MB
@@ -56,7 +75,7 @@ class Needs:
             raise ValueError(
                 f"NEEDS: memory_mb must be a number from {MIN_MEMORY_MB} to {MAX_MEMORY_MB}"
             )
-        self.memory_mb: int | None = memory
+        self.memory_mb = memory
 
     def to_dict(self) -> dict[str, Any]:
         """The parts that are used, in a form that JSON can express."""
@@ -73,13 +92,33 @@ class Needs:
             hosts = "" if self.network is True else ": " + ", ".join(self.network)
             lines.append("use the network" + hosts)
         if self.programs:
-            names = "any program" if self.programs is True else ", ".join(self.programs)
-            lines.append("run " + names)
+            programs = "any program" if self.programs is True else ", ".join(self.programs)
+            lines.append("run " + programs)
         if self.env:
             lines.append("see " + ", ".join(f"${name}" for name in self.env))
+        for key, verb in (("resources", "read"), ("tools", "call"), ("prompts", "fill in")):
+            names = getattr(self, key)
+            if names:
+                shown = "" if names is True else ": " + ", ".join(names)
+                lines.append(f"{verb} {key} of this server{shown}")
         if self.memory_mb:
             lines.append(f"use {self.memory_mb} MB of memory")
         return lines
+
+    def check_use(self, kind: str, key: str, plugin: str) -> None:
+        """Raise :class:`ToolError` if the plugin has not declared that it uses this."""
+        if kind not in _USES:
+            return  # the language model, which any plugin may ask
+        allowed = getattr(self, _USES[kind])
+        if allowed is True or any(
+            key.startswith(name[:-1]) if name.endswith("*") else key == name
+            for name in allowed or ()
+        ):
+            return
+        raise ToolError(
+            f"{plugin} may not use the {kind} {key}. If it should, write this near the top of the "
+            f'file: NEEDS = {{"{_USES[kind]}": ["{key}"]}}'
+        )
 
     def resolved(self, resolve: Callable[[str], str]) -> dict[str, Any]:
         """Like :meth:`to_dict`, with the final paths."""

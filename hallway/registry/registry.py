@@ -82,9 +82,16 @@ class Entry:
         if field not in self._schemas:
             from .schema import Schema
 
-            known = self.definition if field in self.definition else self.extra
+            # The definition of a prompt has "arguments" as well, but no schema.
+            known = self.extra if field in self.extra else self.definition
             self._schemas[field] = Schema(known[field])
         return self._schemas[field]
+
+    @property
+    def is_harmless(self) -> bool:
+        """Whether using it changes nothing. Tools have to say so themselves."""
+        hints = self.definition.get("annotations") or {}
+        return self.kind != "tool" or hints.get("readOnlyHint") is True
 
     def _adopt(self, record: Record) -> None:
         self.key = record.key

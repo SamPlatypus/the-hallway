@@ -309,6 +309,21 @@ def is_inside(path: str, folder: str) -> bool:
 # -- texts ---------------------------------------------------------------
 
 
+def facts(folder: SharedFolder, full: str) -> dict[str, Any] | None:
+    """What a prompt or another tool can use. None if it has just vanished."""
+    try:
+        status = os.stat(full)
+    except OSError:
+        return None
+    return {
+        "path": folder.label(full),
+        "name": readable(os.path.basename(full)),
+        "size": status.st_size,
+        "changed": time.strftime("%Y-%m-%d %H:%M", time.localtime(status.st_mtime)),
+        "is_folder": stat.S_ISDIR(status.st_mode),
+    }
+
+
 def listing(folder: SharedFolder, path: str) -> str:
     """What is in a folder, one line for each."""
     lines = []

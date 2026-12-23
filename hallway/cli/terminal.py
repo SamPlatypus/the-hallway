@@ -7,7 +7,10 @@ import sys
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    import argparse
     from typing import Any
+
+    from ..device.model import LocalModel
 
 _STYLES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33"}
 
@@ -42,6 +45,16 @@ def report(level: str, component: str, message: str) -> None:
         print(styled(text, "dim", sys.stderr), file=sys.stderr)
     elif level in ("warning", "error"):
         print(styled(message, "yellow", sys.stderr), file=sys.stderr)
+
+
+def local_model(options: argparse.Namespace) -> LocalModel | None:
+    """The language model that ``--model`` names."""
+    if getattr(options, "model", None) is None:
+        return None
+    from ..device.model import DEFAULT_URL, LocalModel
+
+    # Others could see a password among the arguments of the program.
+    return LocalModel(options.model or DEFAULT_URL, key=os.environ.get("HALLWAY_MODEL_KEY", ""))
 
 
 # -- questions of a tool -------------------------------------------------

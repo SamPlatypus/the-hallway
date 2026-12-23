@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from ..transport.reactor import Reactor
     from .connection import Connection
     from .context import RequestContext
+    from .inner import Offer
 
     Handler = Callable[[RequestContext, dict[str, Any]], dict[str, Any]]
     Observer = Callable[[str, dict[str, Any]], object]
@@ -178,6 +179,9 @@ class Server:
         #: Set by the tool system: maps a tool name to its ``x-mcp-header``
         #: parameters, so that HTTP can check the headers that mirror them.
         self.param_headers: Callable[[str], dict[str, tuple[str, ...]]] | None = None
+        #: What tools, resources and prompts can use of each other. See
+        #: :mod:`hallway.server.inner`.
+        self.offers: dict[str, Offer] = {}
         self._secret = secret
         self._reactor: Reactor | None = None
         self._control = threading.RLock()

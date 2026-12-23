@@ -17,8 +17,9 @@ from ..errors import ConfigError, NotFound, ToolError
 from ..kit import mime
 from ..kit.content import Image
 from ..kit.context import Context
+from ..kit.reply import Reply
 from ..kit.text import fit, fold
-from ..protocol.uri import to_path
+from ..protocol.uri import from_path, to_path
 from . import files
 from .files import SharedFolder, explain, readable, size_text
 
@@ -82,6 +83,13 @@ class Files:
         if len(there) == 1 or len(self.folders) == 1:
             return (there or self.folders)[0], "" if text == "." else text
         raise NotFound(f"There is no {text}. The path must begin with {self._names(' or ')}")
+
+    def address(self, path: str) -> str:
+        """The address of a file in a shared folder, such as ``notes/todo.md``."""
+        if ".." in path.split("/"):
+            raise NotFound(f"There is no {path}")
+        folder, inside = self.find(path)
+        return from_path(os.path.join(folder.path, inside) if inside else folder.path)
 
     def _names(self, between: str = ", ") -> str:
         return between.join(folder.name for folder in self.folders)
@@ -153,7 +161,7 @@ class Files:
             )
         return found
 
-    def list_files(self, folder: str = "", newest_first: bool = False) -> str:
+    def list_files(self, ctx: Context, folder: str = "", newest_first: bool = False) -> str:
         """
         Args:
             folder: Which folder. Leave it out for an overview
@@ -165,13 +173,18 @@ class Files:
             for shared in self.folders:
                 note = shared.description or ("may be changed" if shared.write else "")
                 lines.append(f"{shared.name}/" + (f"  {note}" if note else ""))
-            return "\n".join(lines)
+            data = [files.facts(shared, shared.path) for shared in self.folders]
+            return Reply("\n".join(lines), data=[each for each in data if each])
         if newest_first:
             from .search import newest
 
             places = [(f, "") for f in self.folders] if everywhere else [self.find(folder)]
-            return newest(places, MAX_NEWEST, self.max_text)
+            return newest(places, MAX_NEWEST, self.max_text, ctx)
         shared, path = self.find(folder)
+        if ctx.wants_data:
+            entries = shared.entries(path)[: files.MAX_LISTED]
+            data = [files.facts(shared, full) for full, _ in entries]
+            return Reply(files.listing(shared, path), data=[each for each in data if each])
         return f"In {shared.label(shared.locate(path))}:\n{self._listing(shared, path)}"
 
     def _listing(self, folder: SharedFolder, path: str) -> str:

@@ -10,6 +10,7 @@ from ..kit.inline import SHORT_SECONDS, abilities, client_name
 from ..registry.definitions import KINDS
 from ..registry.folder import Folder
 from ..registry.registry import Entry
+from ..server.inner import InnerRequest
 from .needs import Needs, expand
 from .pool import Plugin, Sandbox
 
@@ -112,13 +113,14 @@ class _FolderPlugin(Plugin):
 class PluginTarget:
     """Carries out the calls for one tool, resource or prompt of a plugin."""
 
-    __slots__ = ("_key", "_kind", "_sandbox", "_seconds", "plugin")
+    __slots__ = ("_harmless", "_key", "_kind", "_sandbox", "_seconds", "plugin")
 
     def __init__(self, sandbox: Sandbox, plugin: Plugin, entry: Entry) -> None:
         self.plugin = plugin
         self._sandbox = sandbox
         self._kind = entry.kind
         self._key: str = entry.definition.get(KINDS[entry.kind].key, "")
+        self._harmless = entry.is_harmless
         self._seconds: float | None = (
             entry.extra.get("timeout", sandbox.limits.call_seconds) or None
         )
@@ -143,5 +145,7 @@ class PluginTarget:
             "seconds": seconds,
             "abilities": sorted(abilities(request)),
             "client": client_name(request),
+            "inner": isinstance(request, InnerRequest),
+            "harmless": self._harmless,
         }
         return self._sandbox.call(self.plugin, message, request)

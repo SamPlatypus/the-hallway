@@ -25,6 +25,7 @@ from hallway.kit.failure import duration, explain, trace
 from hallway.kit.hints import Field, HintError
 from hallway.registry import definitions
 from hallway.registry.schema import Schema
+from hallway.testing import FakeContext
 from hallway.tools.tool import FunctionTool, Tool, tool
 
 from .support import ServerCase
@@ -329,8 +330,9 @@ class Signatures(unittest.TestCase):
         def function(when: datetime.date = datetime.date.min, kind: Level = Level.LOW):
             pass
 
-        for schema in check(function)[0]["properties"].values():
-            self.assertNotIn("default", schema)
+        properties = check(function)[0]["properties"]
+        self.assertNotIn("default", properties["when"])
+        self.assertEqual(properties["kind"]["default"], Level.LOW.value)
 
     def test_context_and_keywords(self):
         def function(ctx, from_: str, class_: str = "a", plain_: str = "b"):
@@ -651,7 +653,7 @@ class Tools(unittest.TestCase):
         )
         self.assertEqual(found.extra(), {"timeout": 5})
         definitions.check("tool", found.definition())
-        result = found.handle({"a": 1}, None)
+        result = found.handle({"a": 1}, FakeContext())
         self.assertEqual(result["structuredContent"], 2.0)
 
     def test_definition_of_a_class(self):
@@ -695,7 +697,7 @@ class Tools(unittest.TestCase):
 
         raw = Raw()
         self.assertEqual(raw.definition()["inputSchema"], Raw.input_schema)
-        self.assertEqual(raw.handle({"a": 1}, None)["structuredContent"], {"a": 1})
+        self.assertEqual(raw.handle({"a": 1}, FakeContext())["structuredContent"], {"a": 1})
 
     def test_names(self):
         for name, expected in (
@@ -717,18 +719,17 @@ class Tools(unittest.TestCase):
             import asyncio
 
             await asyncio.sleep(0)
-            return f"{ctx}{a}"
+            return f"{ctx.client} {a}"
 
-        self.assertEqual(
-            FunctionTool(wait).handle({"a": 1}, "context ")["content"][0]["text"], "context 1"
-        )
+        result = FunctionTool(wait).handle({"a": 1}, FakeContext(client="chat"))
+        self.assertEqual(result["content"][0]["text"], "chat 1")
 
     def test_values_that_only_python_refuses(self):
         def when(moment: datetime.datetime):
             pass
 
         with self.assertRaisesRegex(ToolError, "An argument cannot be used: .*month"):
-            FunctionTool(when).handle({"moment": "2026-13-01T10:00"}, None)
+            FunctionTool(when).handle({"moment": "2026-13-01T10:00"}, FakeContext())
 
 
 class Modules(ServerCase):
@@ -844,7 +845,7 @@ class Failures(ServerCase):
             raise KeyError("x")
 
         try:
-            FunctionTool(fail).handle({}, None)
+            FunctionTool(fail).handle({}, FakeContext())
         except KeyError as exc:
             # The framework would have caught it. Leave out the line above.
             lines = trace(exc.with_traceback(exc.__traceback__.tb_next)).splitlines()

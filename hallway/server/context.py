@@ -10,6 +10,7 @@ from ..errors import RpcError
 from ..protocol import jsonrpc, versions
 from ..throttle import Throttle
 from .cancel import CancelToken
+from .clock import Clock
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -36,9 +37,11 @@ class RequestContext:
         "_lock",
         "_progress_throttle",
         "_progress_value",
+        "answers",
         "cancel",
         "client_capabilities",
         "client_info",
+        "clock",
         "connection",
         "era",
         "id",
@@ -52,6 +55,7 @@ class RequestContext:
         "server",
         "sink",
         "started",
+        "uses",
     )
 
     def __init__(
@@ -79,7 +83,13 @@ class RequestContext:
         self.progress_token = meta.progress_token
         self.meta = meta.raw
         self.cancel = CancelToken()
+        self.clock = Clock()
         self.started = time.monotonic()
+        #: What the server's own language model has answered. If the client has
+        #: to repeat the request, this is not asked again.
+        self.answers: dict[str, dict[str, Any]] = {}
+        #: How much of what the server offers was used for it. See :mod:`.inner`.
+        self.uses = [0]
         #: Set for ``subscriptions/listen``, which does not end by itself.
         self.long_lived = False
         self._lock = threading.Lock()
@@ -157,6 +167,15 @@ class RequestContext:
             payload = jsonrpc.encode(jsonrpc.notification("notifications/progress", params))
             self._progress_value = progress
             return self.sink.send(payload, jsonrpc.NOTIFICATION, droppable=True)
+
+    def pulse(self, message: str) -> bool:
+        """Show that the work goes on, while nobody knows how much is left.
+
+        The value gets a little closer to the next whole number each time, but
+        never reaches it, because that would be the next step.
+        """
+        value = self._progress_value or 0.0
+        return self.progress(value + (int(value) + 1 - value) * 0.01, None, message)
 
     def log(self, level: str, data: Any, logger: str | None = None) -> bool:
         """Send a log message, if the client asked for messages of this level."""

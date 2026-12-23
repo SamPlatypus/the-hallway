@@ -124,12 +124,15 @@ def parameters(function: Callable[..., Any], descriptions: dict[str, str]) -> Pa
             schema, convert = analysis.shape(hint)
         except HintError as exc:
             raise HintError(f"parameter {name}: {exc}") from None
+        default: Any = defaults.get(name)
+        if hasattr(type(default), "__members__"):  # an Enum
+            default = default.value
         if name not in defaults:
             required.append(public)
-        elif defaults[name] is None:
+        elif default is None:
             schema = _without_null(schema)
-        elif _is_json(defaults[name]):
-            schema["default"] = defaults[name]
+        elif _is_json(default):
+            schema["default"] = default
         if public in descriptions:
             schema.setdefault("description", descriptions[public])
         properties[public] = schema
@@ -149,10 +152,12 @@ def parameters(function: Callable[..., Any], descriptions: dict[str, str]) -> Pa
 
 def result_schema(function: Callable[..., Any]) -> dict[str, Any] | None:
     """The schema of what a function returns, if that is structured data."""
+    from .reply import Reply
+
     try:
         hint = _hints_of(_unwrap(function)).get("return")
         # Plain text has no structure, and "Any" says nothing.
-        if hint in (None, type(None), str, typing.Any, object):
+        if hint in (None, type(None), str, Reply, typing.Any, object):
             return None
         analysis = _Analysis(output=True)
         schema, _ = analysis.shape(hint)

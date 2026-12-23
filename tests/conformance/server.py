@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from hallway import Hallway, HttpTransport, Sandbox, log
+from hallway import Hallway, HttpTransport, Sandbox, TextPrompt, log
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -16,6 +16,7 @@ def build(*, inside: bool = False) -> Hallway:
     app = Hallway(
         "hallway-conformance",
         plugins=[os.path.join(HERE, "plugins")],
+        prompts=[os.path.join(HERE, "prompts")],
         sandbox=Sandbox(isolate=not inside),
         calls_per_minute=0,
         instructions="Everything here exists only for tests.",
@@ -30,6 +31,13 @@ def build(*, inside: bool = False) -> Hallway:
                 """Comes and goes."""
 
             app.tools.add(test_temporary)
+
+    @app.tool
+    def test_trigger_prompt_change():
+        """Adds a prompt, or removes it again."""
+        if not app.prompts.remove("test_temporary"):
+            text = "This comes and goes."
+            app.prompts.add(TextPrompt("test_temporary", text, description="Comes and goes"))
 
     return app
 

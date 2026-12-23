@@ -26,6 +26,7 @@ class CommandCase(ServerCase):
         super().setUp()
         self.home = os.path.join(os.path.realpath(self.tempdir()), "home")
         self.plugins = os.path.join(self.home, "plugins")
+        self.prompts = os.path.join(self.home, "prompts")
         variables = {"HALLWAY_HOME": self.home, "NO_COLOR": "1", "COLUMNS": "90"}
         patch = mock.patch.dict(os.environ, variables)
         patch.start()
@@ -58,8 +59,9 @@ class CommandCase(ServerCase):
         return output, errors
 
     def write(self, name, source):
-        os.makedirs(self.plugins, exist_ok=True)
-        with open(os.path.join(self.plugins, name), "w", encoding="utf-8") as file:
+        folder = self.prompts if name.endswith(".md") else self.plugins
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
             file.write(source)
 
 
@@ -96,7 +98,7 @@ class Commands(CommandCase):
         self.assertEqual(self.run_command("dance")[0], 2)
 
     def test_check(self):
-        self.assertIn("There are no plugins", self.succeed("check"))
+        self.assertIn("There is nothing in", self.succeed("check"))
         self.write("demo.py", DEMO)
         output = self.succeed("check")
         for text in (
@@ -121,7 +123,7 @@ class Commands(CommandCase):
         code, output, _ = self.run_command("check")
         self.assertEqual(code, 1)
         self.assertIn("demo.py also has a tool named add", output)
-        self.fail_with("there is no plugin lost in", "check", "lost")
+        self.fail_with("there is no plugin or prompt lost in", "check", "lost")
 
     def test_call(self):
         self.write("demo.py", DEMO)
@@ -309,37 +311,48 @@ class Templates(CommandCase):
         self.assertGreaterEqual(len(scaffold.templates()), 7)
 
     def test_each_one(self):
+        folders = {self.plugins: 0, self.prompts: 0}
         for template in scaffold.templates():
             with self.subTest(template):
                 name = f"pocket_{template}"
                 output = self.succeed("new", f"Pocket {template}", "-t", template, "--test")
-                path = os.path.join(self.plugins, f"{name}.py")
+                is_prompt = scaffold.is_prompt(template)
+                folder = self.prompts if is_prompt else self.plugins
+                folders[folder] += 1
+                path = os.path.join(folder, name + (".md" if is_prompt else ".py"))
                 self.assertIn(path, output)
                 with open(path, encoding="utf-8") as file:
                     self.assertNotIn("my_tool", file.read())
-                self.assertRegex(output, f"Try it:    hallway call (add_to_)?{name}")
+                command = "prompt" if is_prompt else "call"
+                self.assertRegex(output, f"Try it:    hallway {command} (add_to_)?{name}")
                 checked = self.succeed("check", name)
                 shown = "pocket-resource://{day}" if template == "resource" else name
                 self.assertIn(f"  {shown}", checked)
-                self.assertNotIn("* It has", checked)
-        done = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", os.path.join(self.plugins, "tests")],
-            env={**os.environ, "PYTHONPATH": ROOT},
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn(f"Ran {2 * len(scaffold.templates())} tests", done.stderr)
+                self.assertNotIn("* ", checked)
+        for folder, count in folders.items():
+            done = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", os.path.join(folder, "tests")],
+                env={**os.environ, "PYTHONPATH": ROOT},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"Ran {2 * count} tests", done.stderr)
 
     def test_the_examples_at_their_top(self):
         for template, expected in (
             ("basic", "3\n"),
             ("sqlite", "Remembered as number 1.\n"),
             ("classes", "5 mi = 8.04672 km\n"),
+            (
+                "prompt",
+                "Explain this text to a beginner, in at most five sentences:\n\n"
+                "> The meeting is on Monday at nine\n",
+            ),
         ):
-            self.succeed("new", template, "-t", template)
-            path = os.path.join(self.plugins, f"{template}.py")
+            output = self.succeed("new", template, "-t", template)
+            path = output.split("\n")[0].removeprefix("Created ")
             import shlex
 
             command = shlex.split(scaffold.example(path))

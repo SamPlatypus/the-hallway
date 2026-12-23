@@ -17,6 +17,7 @@ from math import log
 
 from ..errors import ToolError
 from ..kit import mime
+from ..kit.reply import Reply
 from ..kit.text import fit, fold
 from . import files
 
@@ -105,17 +106,25 @@ def search(places: list[tuple[SharedFolder, str]], text: str, ctx: Context, room
         if note:
             break
     if not found:
-        return "\n".join(filter(None, [f"No file contains {' or '.join(words)}.", note]))
+        text = "\n".join(filter(None, [f"No file contains {' or '.join(words)}.", note]))
+        return Reply(text, data=[])
     weights = _weigh(found, count, words)
     found.sort(key=lambda file: (-file.score, -file.changed))
     good = [file for file in found if file.score >= found[0].score * _MIN_SHARE]
-    blocks = [_describe(file, words, weights) for file in good[:MAX_RESULTS]]
+    shown = good[:MAX_RESULTS]
+    blocks = [_describe(file, words, weights) for file in shown]
     blocks += [""] * (len(good) - len(blocks))  # so that they are counted
     best = found[0]
     has_all = all(map(max, best.counts, best.in_name))
     heading = "" if has_all else "No file contains all of these words. The closest:"
-    shown = fit(blocks, MAX_RESULTS, room, "more. Use more words to find fewer.")
-    return "\n".join(filter(None, [heading, shown, note]))
+    results = fit(blocks, MAX_RESULTS, room, "more. Use more words to find fewer.")
+    lines = [[line.partition(": ")[2] for line in block.split("\n")[1:]] for block in blocks]
+    data = [
+        {**facts, "lines": lines[index]}
+        for index, file in enumerate(shown)
+        if (facts := files.facts(file.folder, file.path)) is not None
+    ]
+    return Reply("\n".join(filter(None, [heading, results, note])), data=data)
 
 
 def _count(path: str, size: int, words: list[str]) -> tuple[list[int], int]:
@@ -191,19 +200,22 @@ def _cut(line: str, folded: str, words: list[str]) -> str:
     return ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
 
 
-def newest(places: list[tuple[SharedFolder, str]], count: int, room: int) -> str:
+def newest(places: list[tuple[SharedFolder, str]], count: int, room: int, ctx: Context) -> str:
     """The files that changed last."""
     found = []
     for folder, path in places:
         for full, status in folder.walk(path=path):
-            found.append((status.st_mtime, folder.label(full), status.st_size))
+            found.append((status.st_mtime, full, folder))
             if len(found) >= files.MAX_WALKED:
                 break
-    found.sort(reverse=True)
-    lines = [
-        f"{label}  {files.size_text(size)}  "
-        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(changed))}"
-        for changed, label, size in found[:count]
+    found.sort(key=lambda file: file[:2], reverse=True)
+    if ctx.wants_data:
+        count, room = files.MAX_LISTED, 1 << 30  # a prompt shortens it by itself
+    data = [
+        facts
+        for _, full, folder in found[:count]
+        if (facts := files.facts(folder, full)) is not None
     ]
+    lines = [f"{f['path']}  {files.size_text(f['size'])}  {f['changed']}" for f in data]
     lines += [""] * (len(found) - len(lines))
-    return fit(lines, count, room, "older files.") or "[nothing]"
+    return Reply(fit(lines, count, room, "older files.") or "[nothing]", data=data)

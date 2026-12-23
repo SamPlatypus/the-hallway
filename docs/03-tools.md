@@ -44,7 +44,7 @@ The name, the type hints and the docstring are what the model learns about the t
 types. `ToolError` is for problems that the model should read; it can then try again.
 
 `hallway new` without a name lists the templates: `basic`, `files`, `sqlite`, `program`,
-`web`, `ask` and `classes`.
+`web`, `ask` and `classes`, and those of the next two stages.
 
 ## How the parts fit together
 
@@ -99,6 +99,9 @@ NEEDS = {
     "network": ["192.168.1.20"],  # or True for every address
     "programs": ["termux-battery-status"],  # or True for every program
     "env": ["LAMP_TOKEN"],  # environment variables
+    "resources": ["device://battery", "notes/*"],  # of this server, for ctx.read()
+    "tools": ["search_files"],  # for ctx.call(), or True for all
+    "prompts": ["persona"],  # for ctx.fill()
     "memory_mb": 512,
 }
 ```
@@ -177,7 +180,8 @@ server, and a call that hangs inside a system function cannot be stopped.
 
 The memory limit is an upper bound: Android's memory allocator reserves more than it
 uses, so a plugin may get an error earlier. Programs that a plugin starts are not covered
-by it. While the user answers a question, the time does not count.
+by it. While the user answers a question, the time does not count. Plugins that use each
+other get one more process if there is none left.
 
 ## The command line
 
@@ -257,9 +261,14 @@ structured data with an output schema. `Result` gives full control.
 
 **Use the context** by adding a parameter named `ctx`: `ctx.data_dir`, `ctx.time_left`,
 `ctx.progress(3, 10)`, `ctx.log("...")`, `ctx.ask(...)`, `ctx.confirm(...)`,
-`ctx.sample(...)` to ask the client's model, and `ctx.roots()`. If the client cannot do
+`ctx.sample(...)` to ask a language model, and `ctx.roots()`. If the client cannot do
 what a tool needs, the tool ends with an explanation. `ctx.can_ask` and `ctx.can_sample`
 tell in advance.
+
+**Use what the server offers** with `ctx.read(address)`, `ctx.call(tool, ...)` and
+`ctx.fill(prompt, ...)`. They return a text with the data behind it, in `.data`. A tool that
+is marked as reading only can only call others that are. See
+[Prompt system](05-prompts.md#integration-points).
 
 **Test a tool** without a server:
 

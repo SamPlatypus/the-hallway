@@ -26,6 +26,7 @@ from ..errors import (
     ToolError,
 )
 from ..kit.failure import duration
+from ..server import inner
 from ..transport.framing import LineSplitter
 
 TYPE_CHECKING = False
@@ -217,11 +218,10 @@ class Process:
                     request.log(level, data, self.label)
                 elif "updated" in event:
                     request.server.hub.resource_updated(event["updated"])
-                elif "ask" in event:
-                    asked = time.monotonic()
-                    self._answer(event["ask"], request)
+                elif "ask" in event or "use" in event:
+                    waited = self._answer(event, message, request)
                     if deadline is not None:
-                        deadline += time.monotonic() - asked
+                        deadline += waited
                 else:
                     return self._finish(message, event)
         except _TimeUp:
@@ -249,13 +249,29 @@ class Process:
                 if self._interrupted:
                     self.spent = True
 
-    def _answer(self, requests: dict[str, Any], request: RequestContext) -> None:
-        """Pass a question on to the client."""
+    def _answer(
+        self, event: dict[str, Any], message: dict[str, Any], request: RequestContext
+    ) -> float:
+        """Pass a question on to the client, or use something else that the server offers.
+
+        Returns how many seconds of this do not count.
+        """
+        stood = request.clock.stood
+        reply: dict[str, Any]
         try:
-            answer = request.ask_client(requests)
+            if "ask" in event:
+                reply = {"answer": request.ask_client(event["ask"])}
+            else:
+                kind, key, arguments = event["use"]
+                self.plugin.needs.check_use(kind, key, self.label)
+                answer = inner.use(request, kind, key, arguments, harmless=message["harmless"])
+                reply = {"answer": answer}
         except NoAnswer as exc:
-            self._send({"refused": exc.message})
-            return
+            reply = {"refused": exc.message}
+        except ToolError as exc:
+            reply = {"refused": str(exc), "absent": isinstance(exc, NotFound)}
+            if isinstance(exc, CannotAsk):
+                reply["missing"] = exc.capability
         except (ControlFlow, RpcError):
             # Either the client repeats the call with the answer, or there will
             # not be one. The process can be used again if it ends cleanly.
@@ -268,7 +284,9 @@ class Process:
                 except (_TimeUp, _Ended, _Unusable):
                     self.close()
             raise
-        self._send({"answer": answer})
+        waited = request.clock.stood - stood
+        self._send({**reply, "waited": waited})
+        return waited
 
     def _finish(self, message: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]:
         self._is_working = False

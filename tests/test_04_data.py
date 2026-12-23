@@ -12,15 +12,16 @@ import time
 import unittest
 from unittest import mock
 
-from hallway import Hallway, ToolError
+from hallway import Hallway, Reply, ToolError
 from hallway.device import facts, termux
 from hallway.errors import ConfigError, RpcError
-from hallway.kit.table import to_text
+from hallway.kit.table import from_csv, to_text
 from hallway.protocol import jsonrpc
 from hallway.resources import databases
 from hallway.resources.databases import Databases, SharedDatabase, clean
 from hallway.resources.local_api import SharedApi
 from hallway.resources.phone import SharedPhone
+from hallway.testing import FakeContext
 
 from .support import ServerCase, wait_until
 from .test_03_cli import CommandCase
@@ -145,6 +146,32 @@ class SharedDatabases(DataCase):
         self.assertIn("no such column: nme. There are: customers(id INTEGER", wrong)
         self.assertNotIn("orders(", wrong)
 
+    def test_rows_for_prompts(self):
+        shared = Databases()
+        shared.add(SharedDatabase(self.path))
+        ctx = FakeContext(wants_data=True)
+        found = shared.query_database("SELECT id, city, photo FROM customers", ctx)
+        self.assertEqual(
+            found, "id | city | photo\n--- | --- | ---\n1 | London | [2 bytes]\n2 |  | "
+        )
+        self.assertEqual(
+            found.data,
+            [
+                {"id": 1, "city": "London", "photo": "[2 bytes]"},
+                {"id": 2, "city": None, "photo": None},
+            ],
+        )
+        nothing = shared.query_database("SELECT id FROM customers WHERE 0", ctx)
+        self.assertEqual((nothing, nothing.data), ("No rows. (Columns: id)", []))
+        many = (
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT {}) SELECT x FROM c"
+        )
+        self.assertEqual(len(shared.query_database(many.format(1000), ctx).data), 1000)
+        with self.assertRaisesRegex(ToolError, "This has more than 1000 rows. Ask for fewer"):
+            shared.query_database(many.format(1001), ctx)
+        with self.assertRaisesRegex(ToolError, "Two columns are called id. Give one another name"):
+            shared.query_database("SELECT id, id FROM customers", ctx)
+
     def test_nothing_can_be_changed(self):
         client = self.start()
         with open(self.path, "rb") as file:
@@ -246,6 +273,7 @@ class SharedDatabases(DataCase):
             SELECT * FROM pragma_table_info('secrets')
         """
         statements = [line.strip() for line in ways.strip().split("\n")]
+        ctx = FakeContext()
         with sqlite3.connect(self.path) as db:
             db.execute("CREATE VIEW hidden AS SELECT password FROM secrets")
             db.execute("CREATE VIEW nested AS SELECT length(password) AS length FROM hidden")
@@ -255,16 +283,16 @@ class SharedDatabases(DataCase):
             shared.add(SharedDatabase(self.path, tables=tables))
             for sql in statements:
                 with self.subTest(sql, tables=tables), self.assertRaises(ToolError) as caught:
-                    shared.query_database(sql)
+                    shared.query_database(sql, ctx)
                 self.assertNotIn("hunter2", str(caught.exception))
             # What is allowed still works.
-            self.assertIn("Ada", shared.query_database("SELECT name FROM customers"))
-            self.assertIn("2", shared.query_database("SELECT count(*) FROM customers"))
-            values = shared.query_database("SELECT value FROM json_each('[7, 8]')")
+            self.assertIn("Ada", shared.query_database("SELECT name FROM customers", ctx))
+            self.assertIn("2", shared.query_database("SELECT count(*) FROM customers", ctx))
+            values = shared.query_database("SELECT value FROM json_each('[7, 8]')", ctx)
             self.assertEqual(values, "value\n---\n7\n8")
         shared = Databases()
         shared.add(SharedDatabase(self.path, tables=["customers", "nested"]))
-        self.assertIn("7", shared.query_database("SELECT * FROM nested"))
+        self.assertIn("7", shared.query_database("SELECT * FROM nested", ctx))
         with sqlite3.connect(self.path) as db:
             for view in ("hidden", "nested", "large"):
                 db.execute(f"DROP VIEW {view}")
@@ -272,10 +300,10 @@ class SharedDatabases(DataCase):
         shared = Databases()
         shared.add(SharedDatabase(self.path, tables=["customers"]))
         sql = "WITH a AS (SELECT name FROM customers) SELECT count(*) FROM a"
-        self.assertIn("2", shared.query_database(sql))
+        self.assertIn("2", shared.query_database(sql, ctx))
         for sql in statements:
             with self.subTest(sql, views=False), self.assertRaises(ToolError):
-                shared.query_database(sql)
+                shared.query_database(sql, ctx)
 
     def test_large_cells(self):
         with sqlite3.connect(self.path) as db:
@@ -383,6 +411,25 @@ class SharedDatabases(DataCase):
         self.assertEqual(to_text(["a"], rows, 9, 9), ("a\n---\n\nx y", 2, False))
         self.assertEqual(to_text(["a"], rows[1:], 9, 0), ("a\n---\nx y", 1, False))
         self.assertEqual(to_text(["a"], [], 9, 9), ("a\n---", 0, True))
+
+    def test_csv(self):
+        for text, rows in {
+            "a,b\n1,2\n": [{"a": "1", "b": "2"}],
+            "\ufeffa;b\r\n1,5;2\r\n\r\n": [{"a": "1,5", "b": "2"}],
+            "a\tb\n1, x\t2": [{"a": "1, x", "b": "2"}],
+            'a, b\n"1, ""x""\ny"\n1,2,3\n': [{"a": '1, "x"\ny'}, {"a": "1", "b": "2"}],
+            "a\nx\n": [{"a": "x"}],
+            "a,b": [],
+            "": [],
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(from_csv(text), rows)
+        with self.assertRaises(ValueError):
+            from_csv("a\n" + "x" * 200_000)
+        # What only looks like it is just a text.
+        self.assertIsNone(Reply("x" * 200_000, mime_type="text/csv").data)
+        self.assertIsNone(Reply("[ ] buy milk").data)
+        self.assertEqual(Reply("[1]").data, [1])
 
 
 class Service(http.server.BaseHTTPRequestHandler):

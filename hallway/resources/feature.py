@@ -9,15 +9,17 @@ from .. import log
 from ..errors import CannotAsk, NotFound, RpcError, ToolError
 from ..kit.inline import Shelf
 from ..protocol import jsonrpc, versions
-from ..protocol.uri import MAX_LENGTH, normalize
+from ..protocol.uri import MAX_LENGTH, has_scheme, normalize
 from ..registry import definitions, listing
 from ..registry.definitions import RESOURCE, TEMPLATE, DefinitionError
 from ..registry.registry import bad_cursor, make_cursor, open_cursor
+from ..server import inner
 from .checks import check_values
 from .updates import Updates
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Any
 
     from ..protocol.uri_template import Template
@@ -52,6 +54,8 @@ class Resources:
         self._server: Server | None = None
         self._templates: dict[str, Template] = {}
         self._updates = Updates(self)
+        #: Knows the addresses of shared files. See :meth:`address`.
+        self.short_names: Callable[[str], str] | None = None
 
     def add(self, *things: Any) -> None:
         """Offer functions marked with ``@resource``, :class:`Resource` objects or classes.
@@ -79,6 +83,7 @@ class Resources:
         for method in (self._subscribe, self._unsubscribe):
             name = f"resources/{method.__name__[1:]}"
             server.method(name, method, eras=(versions.LEGACY,))
+        server.offers[inner.RESOURCE] = lambda request, uri, _: self.read(uri, request)
         server.hub.offer("resource_updates")
         server.hub.knows = self._knows
         server.hub.on_interest(self._updates.interest_changed)
@@ -129,6 +134,16 @@ class Resources:
             known = self._templates[text] = Template(text)
         return known
 
+    def address(self, name: str) -> str:
+        """The address behind a short name, such as ``notes/todo.md``.
+
+        Shared files have one: the name of the folder, and the path inside. What
+        is an address already stays as it is.
+        """
+        if self.short_names is None or has_scheme(name.strip()):
+            return name
+        return self.short_names(name)
+
     def _similar(self, uri: str) -> str:
         from difflib import get_close_matches
 
@@ -136,7 +151,13 @@ class Resources:
             entry.key for kind in (RESOURCE, TEMPLATE) for entry in self.registry.entries(kind)
         ]
         found = get_close_matches(uri, known, n=1)
-        return f". Did you mean {found[0]}?" if found else ""
+        if found:
+            return f". Did you mean {found[0]}?"
+        if self.short_names is None and not has_scheme(uri) and ("/" in uri or "." in uri):
+            return (
+                ", because no folder is shared. Start the server with one, such as --read ~/notes"
+            )
+        return ""
 
     def _knows(self, uri: str) -> bool:
         try:
@@ -150,10 +171,12 @@ class Resources:
     def read(self, uri: str, request: RequestContext) -> dict[str, Any]:
         """Read a resource on behalf of a client. Returns a ``ReadResourceResult``.
 
+        Shared files can also be called by their short name, see :meth:`address`.
         Raises :class:`NotFound` or another :class:`ToolError`, and
         :class:`RpcError` if the address is wrong.
         """
         self.registry.refresh()
+        uri = self.address(uri)
         entry, values = self.find(uri)
         values = check_values(entry, uri, values)
         started = time.monotonic()

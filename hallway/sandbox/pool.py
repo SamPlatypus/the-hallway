@@ -20,6 +20,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
+    from ..server.cancel import CancelToken
     from ..server.context import RequestContext
     from ..server.core import Server
     from .inprocess import InProcess
@@ -107,7 +108,8 @@ class Sandbox:
         self._server: Server | None = None
         self._cond = threading.Condition()
         self._runners: list[Runner] = []
-        self._busy: set[Runner] = set()
+        #: Those that are working, and the request they work for.
+        self._busy: dict[Runner, CancelToken | None] = {}
         self._starting = 0
         self._stopped = False
         self._timer_lock = threading.Lock()
@@ -217,7 +219,7 @@ class Sandbox:
                         request.cancel.raise_if_cancelled()
                         found = self._find(plugin, unwanted)
                         if found is not None:
-                            self._busy.add(found)
+                            self._busy[found] = request.cancel
                             return found, {}
                     if len(self._runners) + self._starting < self.limits.max_processes:
                         break
@@ -226,7 +228,7 @@ class Sandbox:
                         unwanted.append(idle[0])
                         self._forget(idle[:1])
                         break
-                    if request is None:
+                    if request is None or self._waits_for(request):
                         break  # one more, for a moment
                     if time.monotonic() >= patience:
                         raise Unavailable("too many other plugins are busy")
@@ -235,7 +237,7 @@ class Sandbox:
         finally:
             self._end(unwanted)
         try:
-            return self._start(plugin, describe=request is None)
+            return self._start(plugin, request)
         finally:
             with self._cond:
                 self._starting -= 1
@@ -254,7 +256,18 @@ class Sandbox:
             self._forget([runner])
         return None
 
-    def _start(self, plugin: Plugin, *, describe: bool) -> tuple[Runner, dict[str, Any]]:
+    def _waits_for(self, request: RequestContext) -> bool:
+        """Whether a process waits for what is to be done. Lock held.
+
+        Plugins can use each other. If all of them waited for a process while
+        they occupy one, it would never go on.
+        """
+        return any(cancel is request.cancel for cancel in self._busy.values())
+
+    def _start(
+        self, plugin: Plugin, request: RequestContext | None
+    ) -> tuple[Runner, dict[str, Any]]:
+        describe = request is None
         if not describe:
             plugin.check()
         os.makedirs(plugin.data_dir, mode=0o700, exist_ok=True)
@@ -298,7 +311,7 @@ class Sandbox:
             if self._stopped:
                 runner.kill()
             self._runners.append(runner)
-            self._busy.add(runner)
+            self._busy[runner] = None if request is None else request.cancel
         self._look_after()
         return runner, ready
 
@@ -312,8 +325,10 @@ class Sandbox:
     def _give_back(self, runner: Runner) -> None:
         runner.idle_since = time.monotonic()
         with self._cond:
-            self._busy.discard(runner)
+            self._busy.pop(runner, None)
             unwanted = [runner] if runner.spent or self._stopped else []
+            if not unwanted and len(self._runners) > self.limits.max_processes:
+                unwanted = self._idle()[:1]  # there was one more for a moment
             self._forget(unwanted)
             self._cond.notify_all()
         self._end(unwanted)

@@ -8,11 +8,11 @@ them: a call that takes too long is answered, but its thread cannot be stopped.
 from __future__ import annotations
 
 import threading
-import time
 
 from .. import log
 from ..errors import ControlFlow, NoAnswer, RequestCancelled, RpcError, ToolError
 from ..registry.registry import Entry
+from ..server import inner
 from ..server.interact import MAY_ASK
 from .context import Context, ContextLink
 from .failure import duration, explain, trace
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from typing import Any, TypeVar
 
     from ..registry.registry import Registry
+    from ..sandbox.needs import Needs
     from ..server.cancel import CancelToken
     from ..server.context import RequestContext
     from .item import Item
@@ -34,18 +35,21 @@ _log = log.get("app")
 
 #: How many calls of one item may hang before it is not called any more.
 _MAX_HANGING = 3
-#: How often to look whether the user has answered.
-_ASKING_SECONDS = 1.0
+#: The least pause between two looks at the clock.
+_LOOK_SECONDS = 0.05
 #: Lists and suggestions have to come sooner than results.
 SHORT_SECONDS = 10.0
 
 
 def abilities(request: RequestContext) -> frozenset[str]:
-    """What the client can be asked for."""
+    """What the client can be asked for, and whether the server has a model."""
     if request.method not in MAY_ASK:
         return frozenset()
     wanted = (("elicitation", "form"), ("sampling", None), ("roots", None))
-    return frozenset(name for name, mode in wanted if request.client_supports(name, mode))
+    found = {name for name, mode in wanted if request.client_supports(name, mode)}
+    if inner.MODEL in request.server.offers:
+        found.add(inner.MODEL)
+    return frozenset(found)
 
 
 def client_name(request: RequestContext) -> str:
@@ -56,14 +60,27 @@ class RequestLink(ContextLink):
     """Connects a :class:`Context` with a request in the same process."""
 
     def __init__(
-        self, request: RequestContext, name: str, data_dir: str, seconds: float | None
+        self,
+        request: RequestContext,
+        name: str,
+        data_dir: str,
+        seconds: float | None,
+        *,
+        harmless: bool = False,
+        needs: Needs | None = None,
     ) -> None:
         self._request = request
         self._name = name
+        self._harmless = harmless
+        self._needs = needs
         self.abilities = abilities(request)
         self.client = client_name(request)
         self.data_dir = data_dir
-        self.deadline = None if seconds is None else time.monotonic() + seconds
+        self.deadline = None if seconds is None else self.now() + seconds
+        self.is_inner = isinstance(request, inner.InnerRequest)
+
+    def now(self) -> float:
+        return self._request.clock.now()
 
     def _continue(self) -> None:
         self._request.cancel.raise_if_cancelled()
@@ -86,17 +103,16 @@ class RequestLink(ContextLink):
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         self._continue()
-        asked = time.monotonic()
-        self.asking = True
         try:
             return self._request.ask_client(requests)
         except NoAnswer as exc:
             raise ToolError(exc.message) from None  # the tool may do without
-        finally:
-            # While the user thinks, the time does not count.
-            if self.deadline is not None:
-                self.deadline += time.monotonic() - asked
-            self.asking = False  # not earlier, or the time would seem to be up
+
+    def use(self, kind: str, key: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self._continue()
+        if self._needs is not None:
+            self._needs.check_use(kind, key, self._name)
+        return inner.use(self._request, kind, key, arguments, harmless=self._harmless)
 
 
 def run_with_limit(
@@ -126,13 +142,12 @@ def run_with_limit(
     thread.start()
     remove = None if cancel is None else cancel.on_cancel(done.set)
     try:
-        while True:
-            # The deadline moves while the user is being asked something.
-            left = None if link.deadline is None else link.deadline - time.monotonic()
-            if left is not None and link.asking:
-                left = max(left, _ASKING_SECONDS)
-            if done.wait(None if left is None else max(0.0, left)) or (left or 0) <= 0:
+        while not done.is_set():
+            # The clock may stand still in the meantime, so this may need several rounds.
+            left = None if link.deadline is None else link.deadline - link.now()
+            if left is not None and left <= 0:
                 break
+            done.wait(None if left is None else max(left, _LOOK_SECONDS))
     finally:
         if remove is not None:
             remove()
@@ -150,10 +165,11 @@ def run_with_limit(
 class InlineTarget:
     """Carries out the calls for one item of the application."""
 
-    __slots__ = ("_hanging", "_item", "_seconds", "data_dir")
+    __slots__ = ("_hanging", "_harmless", "_item", "_seconds", "data_dir")
 
     def __init__(self, item: Item, *, data_dir: str = "", seconds: float | None = None) -> None:
         self._item = item
+        self._harmless = item.kind != "tool" or bool(getattr(item, "read_only", False))
         self.data_dir = data_dir
         self._seconds = item.extra().get("timeout", seconds) or None
         self._hanging: list[threading.Thread] = []
@@ -170,7 +186,7 @@ class InlineTarget:
         self._hanging = [thread for thread in self._hanging if thread.is_alive()]
         if len(self._hanging) >= _MAX_HANGING:
             raise ToolError(f"{item.key} cannot be used, because earlier calls never ended.")
-        link = RequestLink(request, item.key, self.data_dir, seconds)
+        link = RequestLink(request, item.key, self.data_dir, seconds, harmless=self._harmless)
         context = Context(link)
         try:
             if seconds is None:

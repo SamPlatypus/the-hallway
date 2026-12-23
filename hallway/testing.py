@@ -1,8 +1,8 @@
-"""Trying out tools and resources in tests, without a server, a client or a model.
+"""Trying out tools, resources and prompts in tests, without a server, a client or a model.
 
 ::
 
-    from hallway.testing import FakeContext, load, read, run
+    from hallway.testing import FakeContext, fill, load, read, run
 
     plugin = load("~/.hallway/plugins/greet.py")
 
@@ -15,28 +15,32 @@
 
         def test_there_is_a_note_for_today(self):
             self.assertIn("milk", read(plugin.note, "notes://today").text)
+
+        def test_plans_with_the_note(self):
+            ctx = FakeContext(offers={"notes://today": "Buy milk"})
+            self.assertIn("Buy milk", fill(load("~/.hallway/prompts/plan.md"), ctx=ctx).text)
 """
 
 from __future__ import annotations
 
 import os
 
-from .errors import ToolError
+from .errors import NotFound, ToolError
 from .kit.context import Context, ContextLink
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-    from types import ModuleType
+    from collections.abc import Iterable, Mapping
     from typing import Any
 
 
 class Outcome:
     """What a client would receive."""
 
-    def __init__(self, result: dict[str, Any]) -> None:
+    def __init__(self, result: dict[str, Any], data: Any = None) -> None:
         #: The complete result, in the form of the protocol.
         self.result = result
+        self._data = data
 
     @property
     def text(self) -> str:
@@ -47,8 +51,11 @@ class Outcome:
 
     @property
     def data(self) -> Any:
-        """The structured data, if the tool returns any."""
-        return self.result.get("structuredContent")
+        """The structured data, if the tool returns any.
+
+        With ``FakeContext(wants_data=True)``, also that of a :class:`Reply`.
+        """
+        return self.result.get("structuredContent", self._data)
 
     @property
     def is_error(self) -> bool:
@@ -63,7 +70,10 @@ class FakeContext(Context):
 
     ``answers`` are what the user answers, one after the other: a dict with the
     values of a form, True to confirm, or None to decline. ``samples`` are the
-    texts that the client's language model produces.
+    texts that a language model produces. ``offers`` is what the server offers:
+    the names of tools and prompts and the addresses of resources, each with the
+    result, or with a function that returns it. With ``wants_data``, it plays the
+    part of a prompt or another tool instead of a client.
     """
 
     def __init__(
@@ -72,11 +82,14 @@ class FakeContext(Context):
         answers: Iterable[dict[str, Any] | bool | None] | None = None,
         samples: Iterable[str] | None = None,
         roots: Iterable[dict[str, Any]] | None = None,
+        offers: Mapping[str, Any] | None = None,
         data_dir: str | None = None,
         client: str = "test",
+        wants_data: bool = False,
     ) -> None:
-        self._fake = _FakeLink(answers, samples, roots, data_dir)
+        self._fake = _FakeLink(answers, samples, roots, offers or {}, data_dir)
         self._fake.client = client
+        self._fake.is_inner = wants_data
         super().__init__(self._fake)
 
     @property
@@ -104,6 +117,11 @@ class FakeContext(Context):
         """The addresses that were given to :meth:`updated`."""
         return self._fake.updates
 
+    @property
+    def used(self) -> list[tuple[str, dict[str, Any]]]:
+        """What of the ``offers`` was used, and with which arguments."""
+        return self._fake.used
+
 
 class _FakeLink(ContextLink):
     def __init__(
@@ -111,6 +129,7 @@ class _FakeLink(ContextLink):
         answers: Iterable[dict[str, Any] | bool | None] | None,
         samples: Iterable[str] | None,
         roots: Iterable[dict[str, Any]] | None,
+        offers: Mapping[str, Any],
         data_dir: str | None,
     ) -> None:
         offered = {"elicitation": answers, "sampling": samples, "roots": roots}
@@ -118,12 +137,14 @@ class _FakeLink(ContextLink):
         self._answers = list(answers or ())
         self._samples = list(samples or ())
         self._roots = list(roots or ())
+        self._offers = offers
         self._data_dir = data_dir
         self.questions: list[str] = []
         self.prompts: list[str] = []
         self.messages: list[Any] = []
         self.steps: list[tuple[float, float | None, str | None]] = []
         self.updates: list[str] = []
+        self.used: list[tuple[str, dict[str, Any]]] = []
 
     @property
     def data_dir(self) -> str:  # type: ignore[override]
@@ -145,6 +166,25 @@ class _FakeLink(ContextLink):
 
     def updated(self, uri: str) -> None:
         self.updates.append(uri)
+
+    def use(self, kind: str, key: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        from .kit import content
+        from .prompts.prompt import to_messages
+
+        self.used.append((key, arguments))
+        if key not in self._offers:
+            raise NotFound(f"there is no {key}; add it to FakeContext(offers={{...}})")
+        value = self._offers[key]
+        if callable(value):
+            value = value(**arguments)
+        if kind == "resource":
+            return {"contents": content.contents(value, key)}
+        if kind == "prompt":
+            return {"messages": to_messages(value)}
+        items = value if isinstance(value, list) else [value]
+        is_shown = any(isinstance(item, content.Content) for item in items)
+        structured = not (is_shown or isinstance(value, str))
+        return content.to_result(value, structured=structured, with_data=True)
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return {key: self._answer(request) for key, request in requests.items()}
@@ -177,6 +217,7 @@ def run(tool: Any, /, *, ctx: Context | None = None, **arguments: Any) -> Outcom
     """
     from .kit.content import error_result, finish
     from .kit.item import items_of
+    from .kit.reply import DATA
     from .protocol.versions import LATEST_MODERN
     from .registry import definitions
     from .registry.registry import Entry
@@ -192,7 +233,7 @@ def run(tool: Any, /, *, ctx: Context | None = None, **arguments: Any) -> Outcom
         check_result(entry, result)
     except ToolError as exc:
         result = error_result(str(exc))
-    return Outcome(finish(result, LATEST_MODERN, 1 << 30))
+    return Outcome(finish(result, LATEST_MODERN, 1 << 30), result.get(DATA))
 
 
 class Reading:
@@ -250,13 +291,59 @@ def read(resource: Any, uri: str, /, *, ctx: Context | None = None) -> Reading:
     raise NotFound(f"{resource!r} has nothing under {uri}")
 
 
-def load(path: str) -> ModuleType:
-    """Import a plugin from its file. It runs without a sandbox here."""
+class Filled:
+    """What a client would receive for a prompt."""
+
+    def __init__(self, messages: list[dict[str, Any]]) -> None:
+        #: Who says what, in the form of the protocol.
+        self.messages = messages
+
+    @property
+    def text(self) -> str:
+        """All text in it, whoever says it."""
+        from .kit.reply import text_of
+
+        return text_of([message["content"] for message in self.messages], "\n\n")
+
+    def __repr__(self) -> str:
+        return f"<Filled {self.messages!r}>"
+
+
+def fill(prompt: Any, /, *, ctx: Context | None = None, **arguments: Any) -> Filled:
+    """Fill in a prompt the way a server does: with the same checks.
+
+    ``prompt`` is a function with ``@prompt``, a :class:`Prompt` or a class
+    derived from it, or what :func:`load` returns for a text file. Raises
+    :class:`RpcError` if an argument is missing or wrong.
+    """
+    from .kit.item import items_of
+    from .prompts.feature import check_arguments
+    from .prompts.prompt import FunctionPrompt
+    from .registry import definitions
+    from .registry.registry import Entry
+
+    [item] = items_of(prompt) or [FunctionPrompt(prompt)]
+    definition = definitions.check("prompt", item.definition())
+    entry = Entry("prompt", definition, extra=item.extra())
+    entry.key = item.key
+    params = {"arguments": check_arguments(entry, arguments), "max_text": None}
+    return Filled(item.handle(params, FakeContext() if ctx is None else ctx)["messages"])
+
+
+def load(path: str) -> Any:
+    """Import a plugin from its file, or read a prompt from a text file.
+
+    A plugin runs without a sandbox here.
+    """
     import sys
 
     from .kit.loader import load_module, module_name
 
     path = os.path.abspath(os.path.expanduser(path))
+    if path.endswith(".md"):
+        from .prompts.files import read_prompt
+
+        return read_prompt(path)
     folder = os.path.dirname(path)
     if folder not in sys.path:
         sys.path.append(folder)  # for files that it shares with others

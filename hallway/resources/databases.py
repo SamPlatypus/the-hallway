@@ -15,7 +15,8 @@ from urllib.parse import quote
 
 from ..errors import ConfigError, NotFound, ToolError
 from ..kit.context import Context
-from ..kit.table import to_csv, to_text
+from ..kit.reply import Reply
+from ..kit.table import MAX_TEXT, to_csv, to_dicts, to_text
 from .resource import Resource
 
 TYPE_CHECKING = False
@@ -387,7 +388,7 @@ class Databases:
             )
         ]
 
-    def query_database(self, sql: str, database: str = "") -> str:
+    def query_database(self, sql: str, ctx: Context, database: str = "") -> str:
         """
         Args:
             sql: One SELECT statement
@@ -405,13 +406,15 @@ class Databases:
                 if cursor.description is None:
                     raise ToolError("This database can only be read. Use a SELECT statement.")
                 names = [column[0] for column in cursor.description]
+                if ctx.wants_data:
+                    return _complete(names, cursor)
                 text, count, is_all = to_text(names, cursor, MAX_RESULT_ROWS, self.max_text)
             except (sqlite3.Error, sqlite3.Warning) as exc:
                 raise explain(exc, chosen, sql) from exc
         finally:
             db.close()
         if not count:
-            return f"No rows. (Columns: {', '.join(names)})"
+            return _nothing(names)
         if not is_all:
             text += f"\n[Only the first {count} rows. Use WHERE, LIMIT or count(*).]"
         return text
@@ -425,6 +428,19 @@ class Databases:
             return self.databases[0]
         names = ", ".join(database.name for database in self.databases)
         raise ToolError(f"Which database? There are: {names}.")
+
+
+def _complete(names: list[str], cursor: sqlite3.Cursor) -> Reply:
+    """All rows, for a prompt or another tool, which would not notice that some are missing."""
+    rows = cursor.fetchmany(MAX_ROWS + 1)
+    if len(rows) > MAX_ROWS:
+        raise ToolError(f"This has more than {MAX_ROWS} rows. Ask for fewer, with WHERE or LIMIT.")
+    text = to_text(names, rows, MAX_ROWS, MAX_TEXT)[0] if rows else _nothing(names)
+    return Reply(text, data=to_dicts(names, rows))
+
+
+def _nothing(names: list[str]) -> str:
+    return f"No rows. (Columns: {', '.join(names)})"
 
 
 def clean(sql: str) -> str:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import threading
 
 from ..errors import NotFound, RpcError, ToolError
+from ..kit.reply import as_block
 from ..kit.text import fit, fold
 from ..registry.definitions import RESOURCE, TEMPLATE
 from ..registry.registry import Entry
@@ -199,9 +200,4 @@ def _line(uri: str, definition: dict[str, Any]) -> str:
 
 def _block(item: dict[str, Any]) -> dict[str, Any]:
     """What a tool returns for something that was read."""
-    if "text" in item:
-        return {"type": "text", "text": item["text"]}
-    kind = item.get("mimeType", "").partition("/")[0]
-    if kind in ("image", "audio"):
-        return {"type": kind, "data": item["blob"], "mimeType": item["mimeType"]}
-    return {"type": "resource", "resource": item}
+    return {"type": "text", "text": item["text"]} if "text" in item else as_block(item)

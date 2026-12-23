@@ -194,6 +194,10 @@ not let other apps look into `Android/data`.
 The options for sharing work with every command that uses the server, for example
 `hallway call search_files text=dentist --read ~/notes`.
 
+A file in a shared folder also has a short name, the name of the folder and the path inside:
+`hallway read notes/todo.md --read ~/notes`. Prompts, `ctx.read(...)` in a plugin and the tool
+`read_resource` know it as well.
+
 ## Integration points
 
 **Share something from your own application.** This is also possible while the server

@@ -25,6 +25,9 @@ version = { attr = "hallway.__version__" }
 [tool.setuptools.packages.find]
 include = ["hallway*"]
 
+[tool.setuptools.package-data]
+"hallway.kit.templates" = ["*.md"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

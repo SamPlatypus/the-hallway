@@ -19,7 +19,7 @@ The framework is built in seven stages. Each has its own document.
 | 2. [Registry](docs/02-registry.md) | SQLite registry, discovery, versioned schemas | done |
 | 3. [Tool system](docs/03-tools.md) | Tools, sandbox, hot reload, templates, the `hallway` command | done |
 | 4. [Resource system](docs/04-resources.md) | Files, databases, web services and the phone as data, URI templates | done |
-| 5. Prompt system | Templates, context injection, chaining | |
+| 5. [Prompt system](docs/05-prompts.md) | Texts with gaps that are filled in with notes, data and answers of tools; steps for small models | done |
 | 6. Mobile adaptation | Paths, battery and memory, background service | |
 | 7. Integration layer | Embedding, events, connectors, llama.cpp chat | |
 
@@ -45,6 +45,10 @@ python -m hallway serve --read ~/storage/shared/Documents --database ~/budget.db
 
 [Resource system](docs/04-resources.md) describes what a model can do with it, and how to
 offer data of your own.
+
+Prompts are text files in `~/.hallway/prompts`. They can put in what is on the phone, and let
+a small model work in steps. [Prompt system](docs/05-prompts.md) begins with an example that
+plans your day.
 
 ## Tests
 

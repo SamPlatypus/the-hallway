@@ -1,4 +1,4 @@
-"""``hallway new``: starting a plugin from a template."""
+"""``hallway new``: starting a plugin or a prompt from a template."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 from ..errors import HallwayError
 
 _TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
-_TRY_IT = re.compile(r"^Try it: +(.*)$", re.MULTILINE)
+_TRY_IT = re.compile(r"^(?:# )?Try it: +(.*)$", re.MULTILINE)
 
 
 class ScaffoldError(HallwayError):
@@ -20,9 +20,17 @@ def templates() -> dict[str, str]:
     """The names of the templates and what they are for."""
     found = {}
     for file in sorted(os.listdir(_TEMPLATES)):
-        if file.endswith(".py") and not file.endswith("_test.py") and file[0] != "_":
-            found[file[:-3]] = _read(file).partition('"""')[2].partition("\n")[0]
+        name, suffix = os.path.splitext(file)
+        if suffix not in (".py", ".md") or name.startswith("_") or name.endswith("_test"):
+            continue
+        start = '"""' if suffix == ".py" else "# "
+        found[name] = _read(file).partition(start)[2].partition("\n")[0]
     return found
+
+
+def is_prompt(template: str) -> bool:
+    """Whether a template is for a prompt, which is a text file."""
+    return os.path.isfile(os.path.join(_TEMPLATES, f"{template}.md"))
 
 
 def plugin_name(text: str) -> str:
@@ -34,12 +42,13 @@ def plugin_name(text: str) -> str:
 
 
 def create(folder: str, name: str, template: str = "basic", *, test: bool = False) -> list[str]:
-    """Write a new plugin, and a test for it. Returns the paths."""
+    """Write a new plugin or prompt, and a test for it. Returns the paths."""
     known = templates()
     if template not in known:
         raise ScaffoldError(f"unknown template {template!r}; there are: {', '.join(known)}")
     name = plugin_name(name)
-    files = {os.path.join(folder, f"{name}.py"): _read(f"{template}.py")}
+    suffix = ".md" if is_prompt(template) else ".py"
+    files = {os.path.join(folder, name + suffix): _read(template + suffix)}
     if test:
         files[os.path.join(folder, "tests", f"test_{name}.py")] = _read(f"{template}_test.py")
     for path in files:

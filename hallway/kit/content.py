@@ -9,6 +9,8 @@ import json
 import os
 import re
 
+from .reply import DATA, Reply
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -17,6 +19,8 @@ if TYPE_CHECKING:
     PathLike = str | os.PathLike[str]
 
 _MAX_DEPTH = 80
+#: What to do about a text that is too long.
+_HINT = " Ask for a smaller part."
 #: Halves of surrogate pairs. They are not text, and most clients refuse them.
 _HALF_PAIRS = re.compile("[\ud800-\udfff]")
 
@@ -188,7 +192,7 @@ class Result:
         self.meta = meta
 
 
-def to_result(value: Any, *, structured: bool) -> dict[str, Any]:
+def to_result(value: Any, *, structured: bool, with_data: bool = False) -> dict[str, Any]:
     """Turn what a tool returned into a ``CallToolResult``.
 
     ``structured`` says that the tool has declared what its data looks like.
@@ -208,7 +212,10 @@ def to_result(value: Any, *, structured: bool) -> dict[str, Any]:
     if structured:
         data = plain(value)
         return {"content": blocks(data), "structuredContent": data, "isError": False}
-    return {"content": blocks(value), "isError": False}
+    result = {"content": blocks(value), "isError": False}
+    if with_data and isinstance(value, Reply) and isinstance(value.data, (list, dict)):
+        result[DATA] = plain(value.data)
+    return result
 
 
 def error_result(message: str) -> dict[str, Any]:
@@ -222,6 +229,8 @@ def blocks(value: Any) -> list[dict[str, Any]]:
         return [{"type": "text", "text": "Done."}]
     if isinstance(value, Content):
         return [value.to_dict()]
+    if isinstance(value, Reply) and not value and value.blocks:
+        return value.blocks  # such as an image
     if isinstance(value, str):
         return [{"type": "text", "text": str(value)}]
     if isinstance(value, (list, tuple)) and any(isinstance(item, Content) for item in value):
@@ -240,6 +249,9 @@ def contents(value: Any, uri: str, mime_type: str | None = None) -> list[dict[st
         value, mime_type = value.data, value.mime_type
     elif isinstance(value, Text):
         value = value.text
+    elif isinstance(value, Reply) and isinstance(value.data, bytes):
+        mime_type = mime_type or value.mime_type
+        value = value.data
     if isinstance(value, (bytes, bytearray, memoryview)):
         mime_type = mime_type or "application/octet-stream"
         return [{"uri": uri, "mimeType": mime_type, "blob": _base64(bytes(value))}]
@@ -317,25 +329,44 @@ _NOISE = re.compile(
     r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]"
 )
 
+#: What separates messages in the memory of a model: Gemma, Llama, Qwen, Mistral,
+#: DeepSeek and others.
+_MARKERS = re.compile(
+    r"<(?:\|[\w\"-]{1,40}\|?|\w{1,40}\||\uff5c[^<>\n]{1,40}\uff5c|(?:start|end)_of_\w{1,20}"
+    r"|[be]os)>|\[/?INST\]"
+)
+
 
 def clean(text: str) -> str:
-    """Remove what neither a model nor a person can read.
+    """Prepare a text for a language model.
 
     Programs like to colour their output, which means nothing to a model and
-    costs it tokens. Half surrogate pairs cannot even be sent.
+    costs it tokens. Half surrogate pairs cannot even be sent. And if a file
+    contains ``<end_of_turn>``, a local model would take that for the end of the
+    message, and believe what follows as if it had said it itself. With a space
+    in it, it is an ordinary text.
     """
-    return _NOISE.sub("", text) if _NOISE.search(text) is not None else text
+    if _NOISE.search(text) is not None:
+        text = _NOISE.sub("", text)
+    if _MARKERS.search(text) is not None:
+        text = _MARKERS.sub(lambda match: f"{match[0][0]} {match[0][1:]}", text)
+    return text
 
 
-def finish(result: dict[str, Any], version: str, max_text: int) -> dict[str, Any]:
-    """Prepare a tool's result for a client that speaks a certain version."""
+def adapt(
+    blocks: Iterable[dict[str, Any]], version: str, max_text: int, hint: str = _HINT
+) -> list[dict[str, Any]]:
+    """Prepare pieces of content for a client that speaks a certain version.
+
+    All texts together have at most ``max_text`` characters.
+    """
     from ..protocol.versions import at_least
 
     left = max_text
-    blocks_out = []
-    for block in result["content"]:
+    adapted = []
+    for block in blocks:
         if block["type"] == "text":
-            text = shorten(clean(block["text"]), left)
+            text = shorten(clean(block["text"]), left, hint)
             left = max(0, left - len(text))
             block = {**block, "text": text}  # noqa: PLW2901
         elif block["type"] == "audio" and not at_least(version, "2025-03-26"):
@@ -343,8 +374,16 @@ def finish(result: dict[str, Any], version: str, max_text: int) -> dict[str, Any
             block = {"type": "text", "text": text}  # noqa: PLW2901
         elif block["type"] == "resource_link" and not at_least(version, "2025-06-18"):
             block = {"type": "text", "text": f"{block['name']}: {block['uri']}"}  # noqa: PLW2901
-        blocks_out.append(block)
-    finished = {**result, "content": blocks_out}
+        adapted.append(block)
+    return adapted
+
+
+def finish(result: dict[str, Any], version: str, max_text: int) -> dict[str, Any]:
+    """Prepare a tool's result for a client that speaks a certain version."""
+    from ..protocol.versions import at_least
+
+    finished = {**result, "content": adapt(result["content"], version, max_text)}
+    finished.pop(DATA, None)
     data = finished.get("structuredContent")
     if "structuredContent" in finished and (
         not at_least(version, "2025-06-18")
@@ -354,7 +393,7 @@ def finish(result: dict[str, Any], version: str, max_text: int) -> dict[str, Any
     return finished
 
 
-def shorten(text: str, limit: int) -> str:
+def shorten(text: str, limit: int, hint: str = _HINT) -> str:
     """Cut a text that would fill the memory of a small model."""
     if len(text) <= limit:
         return text
@@ -364,4 +403,4 @@ def shorten(text: str, limit: int) -> str:
     if line_end > 0:
         cut = cut[:line_end]
     rest = len(text) - len(cut)
-    return f"{cut}\n[{rest} more characters were left out. Ask for a smaller part.]"
+    return f"{cut}\n[{rest} more characters were left out.{hint}]"
