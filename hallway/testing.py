@@ -1,8 +1,8 @@
-"""Trying out tools in tests, without a server, a client or a model.
+"""Trying out tools and resources in tests, without a server, a client or a model.
 
 ::
 
-    from hallway.testing import FakeContext, load, run
+    from hallway.testing import FakeContext, load, read, run
 
     plugin = load("~/.hallway/plugins/greet.py")
 
@@ -12,6 +12,9 @@
             result = run(plugin.greet, ctx=ctx)
             self.assertEqual(result.text, "Hello Ada!")
             self.assertEqual(ctx.questions, ["What is your name?"])
+
+        def test_there_is_a_note_for_today(self):
+            self.assertIn("milk", read(plugin.note, "notes://today").text)
 """
 
 from __future__ import annotations
@@ -96,6 +99,11 @@ class FakeContext(Context):
         """What was sent with :meth:`progress`."""
         return self._fake.steps
 
+    @property
+    def updates(self) -> list[str]:
+        """The addresses that were given to :meth:`updated`."""
+        return self._fake.updates
+
 
 class _FakeLink(ContextLink):
     def __init__(
@@ -115,6 +123,7 @@ class _FakeLink(ContextLink):
         self.prompts: list[str] = []
         self.messages: list[Any] = []
         self.steps: list[tuple[float, float | None, str | None]] = []
+        self.updates: list[str] = []
 
     @property
     def data_dir(self) -> str:  # type: ignore[override]
@@ -133,6 +142,9 @@ class _FakeLink(ContextLink):
 
     def log(self, level: str, data: Any) -> None:
         self.messages.append(data)
+
+    def updated(self, uri: str) -> None:
+        self.updates.append(uri)
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return {key: self._answer(request) for key, request in requests.items()}
@@ -181,6 +193,61 @@ def run(tool: Any, /, *, ctx: Context | None = None, **arguments: Any) -> Outcom
     except ToolError as exc:
         result = error_result(str(exc))
     return Outcome(finish(result, LATEST_MODERN, 1 << 30))
+
+
+class Reading:
+    """What a client would receive for a resource."""
+
+    def __init__(self, contents: list[dict[str, Any]]) -> None:
+        #: The complete contents, in the form of the protocol.
+        self.contents = contents
+
+    @property
+    def text(self) -> str:
+        """All text in it."""
+        return "\n".join(item["text"] for item in self.contents if "text" in item)
+
+    @property
+    def data(self) -> bytes:
+        """The first content that is not text."""
+        import base64
+
+        for item in self.contents:
+            if "blob" in item:
+                return base64.b64decode(item["blob"])
+        raise AssertionError("there is only text")
+
+    @property
+    def mime_type(self) -> str | None:
+        return self.contents[0].get("mimeType") if self.contents else None
+
+    def __repr__(self) -> str:
+        return f"<Reading {self.contents!r}>"
+
+
+def read(resource: Any, uri: str, /, *, ctx: Context | None = None) -> Reading:
+    """Read an address the way a server does: with the same checks.
+
+    ``resource`` is a function with ``@resource``, a :class:`Resource` or a class
+    derived from it. If there is nothing under the address, :class:`NotFound` is
+    raised, and :class:`RpcError` if a value in it is wrong.
+    """
+    from .errors import NotFound
+    from .kit.item import items_of
+    from .protocol.uri import normalize
+    from .protocol.uri_template import Template
+    from .registry import definitions
+    from .registry.registry import Entry
+    from .resources.checks import check_values
+
+    for item in items_of(resource):
+        values = Template(item.key).match(normalize(uri))
+        if values is not None:
+            definition = definitions.check(item.kind, item.definition())
+            entry = Entry(item.kind, definition, extra=item.extra())
+            params = {"uri": uri, "arguments": check_values(entry, uri, values)}
+            return Reading(item.handle(params, FakeContext() if ctx is None else ctx)["contents"])
+    raise NotFound(f"{resource!r} has nothing under {uri}")
 
 
 def load(path: str) -> ModuleType:

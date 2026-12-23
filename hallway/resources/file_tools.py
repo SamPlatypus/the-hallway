@@ -1,0 +1,341 @@
+"""Tools for shared folders: list, read, search and write files.
+
+Resources are for the app, which shows them to a person. A model on its own can
+only call tools, and some apps know nothing else. Small models write paths in
+many ways and often leave out the folder, so whatever is unambiguous is
+accepted, and otherwise the answer says what would be right.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from typing import Literal
+
+from ..errors import ConfigError, NotFound, ToolError
+from ..kit import mime
+from ..kit.content import Image
+from ..kit.context import Context
+from ..kit.text import fit, fold
+from ..protocol.uri import to_path
+from . import files
+from .files import SharedFolder, explain, readable, size_text
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+    from ..tools.tool import Tool
+
+MAX_ENTRIES = 100
+MAX_NEWEST = 30
+MAX_IMAGE_BYTES = 2_000_000
+#: How many replaced files are kept, and how large they may be together.
+MAX_KEPT = 50
+MAX_KEPT_BYTES = 20_000_000
+
+
+class Files:
+    """All shared folders of a server, and the tools for them.
+
+    ``keep`` is a folder for the old versions of files that a model replaces.
+    ``max_text`` is how many characters the tools return at once.
+    """
+
+    def __init__(self, *, keep: str = "", max_text: int = 16_000) -> None:
+        self.folders: list[SharedFolder] = []
+        self.keep = keep
+        self.max_text = max_text
+        self._writing = threading.Lock()
+
+    def add(self, folder: SharedFolder) -> None:
+        if any(other.name.lower() == folder.name.lower() for other in self.folders):
+            raise ConfigError(
+                f"two shared folders are called {folder.name}; give one of them another name"
+            )
+        self.folders.append(folder)
+
+    # -- paths -----------------------------------------------------------
+
+    def find(self, text: str) -> tuple[SharedFolder, str]:
+        """What a model means by a path: the folder, and the path inside.
+
+        Nothing has to exist there.
+        """
+        text = text.strip().strip("\"'`") or "."
+        path = to_path(text)
+        if path is None and text.startswith(("/", "~")):
+            path = os.path.expanduser(text)
+        if path is not None:
+            full = os.path.realpath(path)
+            # One shared folder may lie in another.
+            for folder in sorted(self.folders, key=lambda folder: -len(folder.path)):
+                if folder.contains(full):
+                    return folder, folder.relative(full)
+        text = os.path.normpath(path or text).lstrip("/") or "."
+        name, _, rest = text.partition("/")
+        for folder in self.folders:
+            if folder.name.lower() == name.lower():
+                return folder, rest
+        there = [f for f in self.folders if os.path.exists(os.path.join(f.path, text))]
+        if len(there) == 1 or len(self.folders) == 1:
+            return (there or self.folders)[0], "" if text == "." else text
+        raise NotFound(f"There is no {text}. The path must begin with {self._names(' or ')}")
+
+    def _names(self, between: str = ", ") -> str:
+        return between.join(folder.name for folder in self.folders)
+
+    def _find_file(self, text: str) -> tuple[SharedFolder, str]:
+        """Like :meth:`find` for a file that has to exist.
+
+        If only one file has this name, it does not matter where it is.
+        """
+        problem: ToolError
+        try:
+            folder, path = self.find(text)
+            full = folder.locate(path)
+            if os.path.exists(full):
+                return folder, path
+            problem = NotFound(f"There is no {folder.label(full)}")
+        except NotFound as exc:
+            problem = exc
+        wanted = fold(os.path.basename(readable(text.strip().rstrip("/"))))
+        labels: dict[str, tuple[SharedFolder, str]] = {}
+        same = []
+        patience = time.monotonic() + 2
+        for folder in self.folders:
+            for full, _ in folder.walk():
+                found = folder, folder.relative(full)
+                labels[folder.label(full)] = found
+                name = fold(readable(os.path.basename(full)))
+                if wanted and wanted in (name, name.rpartition(".")[0]):
+                    same.append(found)
+                if len(labels) >= files.MAX_WALKED or time.monotonic() > patience:
+                    break
+        if len(same) == 1:
+            return same[0]
+        similar = [f.label(os.path.join(f.path, path)) for f, path in same[:3]]
+        if not similar and wanted:
+            from difflib import get_close_matches
+
+            by_name = {fold(label.rpartition("/")[2]): label for label in labels}
+            similar = [by_name[name] for name in get_close_matches(wanted, by_name, n=2)]
+        hint = f". Did you mean {' or '.join(similar)}?" if similar else ""
+        raise NotFound(f"{problem}{hint}")
+
+    # -- tools -----------------------------------------------------------
+
+    def tools(self) -> list[Tool]:
+        """The tools, with the names of the folders in their descriptions."""
+        from ..tools.tool import FunctionTool
+
+        where = f"Folders: {self._names()}."
+        reading: dict[str, Any] = {"read_only": True, "open_world": False}
+        found: list[Tool] = [
+            FunctionTool(self.list_files, description=f"Lists files. {where}", **reading),
+            FunctionTool(self.read_file, description="Reads a file.", **reading),
+            FunctionTool(
+                self.search_files,
+                description=f"Finds files by words in their name or text. {where}",
+                **reading,
+            ),
+        ]
+        writable = ", ".join(folder.name for folder in self.folders if folder.write)
+        if writable:
+            found.append(
+                FunctionTool(
+                    self.write_file,
+                    description=f"Writes a text file. Possible in: {writable}.",
+                    destructive=True,
+                    open_world=False,
+                )
+            )
+        return found
+
+    def list_files(self, folder: str = "", newest_first: bool = False) -> str:
+        """
+        Args:
+            folder: Which folder. Leave it out for an overview
+            newest_first: List the files that changed last, also from the folders below
+        """
+        everywhere = folder.strip() in ("", "/", ".", "*") and len(self.folders) > 1
+        if everywhere and not newest_first:
+            lines = []
+            for shared in self.folders:
+                note = shared.description or ("may be changed" if shared.write else "")
+                lines.append(f"{shared.name}/" + (f"  {note}" if note else ""))
+            return "\n".join(lines)
+        if newest_first:
+            from .search import newest
+
+            places = [(f, "") for f in self.folders] if everywhere else [self.find(folder)]
+            return newest(places, MAX_NEWEST, self.max_text)
+        shared, path = self.find(folder)
+        return f"In {shared.label(shared.locate(path))}:\n{self._listing(shared, path)}"
+
+    def _listing(self, folder: SharedFolder, path: str) -> str:
+        lines = files.listing(folder, path).split("\n")
+        return fit(lines, MAX_ENTRIES, self.max_text, "more. Use search_files to find one of them.")
+
+    def read_file(self, path: str, start: int = 1) -> str | Image:
+        """
+        Args:
+            path: Such as notes/shopping.txt
+            start: The first line, to continue with a long file
+        """
+        folder, inside = self._find_file(path)
+        full = folder.locate(inside)
+        label = folder.label(full)
+        if os.path.isdir(full):
+            return f"{label} is a folder with these files:\n{self._listing(folder, inside)}"
+        kind = mime.by_name(full)
+        file, status = folder.open(inside)
+        with file:
+            if kind is not None and not mime.is_text(kind):
+                if kind.startswith("image/") and status.st_size <= MAX_IMAGE_BYTES:
+                    return Image(file.read(MAX_IMAGE_BYTES), kind)
+                raise ToolError(
+                    f"{label} is not a text ({kind}, {size_text(status.st_size)}), so it cannot "
+                    "be read here."
+                )
+            part = files.read_lines(file, label, max(1, start), None, self.max_text)
+        # Say so if the model has asked for something else.
+        text = "" if label.lower().endswith(path.strip().lower()) else f"[{label}]\n"
+        text += part.text or "[The file is empty.]"
+        if part.is_cut:
+            text += "\n[The end of this line was left out.]"
+        if part.following is not None:
+            text += f"\n[There is more. Continue with start={part.following}.]"
+        return text
+
+    def write_file(
+        self, path: str, text: str, mode: Literal["new", "append", "replace"] = "new"
+    ) -> str:
+        """
+        Args:
+            path: Such as notes/shopping.txt
+            text: What to write
+            mode: "append" adds to the end of a file, "replace" deletes its old text
+        """
+        with self._writing:  # two calls at once must not lose what the other one adds
+            return self._write_file(path, text, mode)
+
+    def _write_file(self, path: str, text: str, mode: str) -> str:
+        folder, inside = self.find(path)
+        if not folder.write:
+            writable = " or ".join(other.name for other in self.folders if other.write)
+            raise ToolError(f"{folder.name} may only be read. Writing is possible in {writable}.")
+        if not inside:
+            raise ToolError(f"The path needs the name of a file, such as {folder.name}/new.txt")
+        # What was found may be a link that leads somewhere else.
+        full = folder.locate(folder.relative(self._existing(folder.locate(inside))))
+        label = folder.label(full)
+        if os.path.isdir(full):
+            raise ToolError(f"{label} is a folder. Add the name of a file.")
+        if not os.path.exists(full):
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            write_text(full, text, label)
+            return f"Created {label} with {_lines(text)}."
+        if mode == "new":
+            raise ToolError(
+                f'{label} exists already. Use mode "append" to add to it, or "replace" to delete '
+                "its old text."
+            )
+        file, status = folder.open(folder.relative(full))
+        with file:
+            if status.st_size > folder.max_bytes:
+                raise ToolError(f"{label} is too large to be changed here.")
+            data = file.read(folder.max_bytes)
+        kind = mime.by_name(full)
+        old = mime.decode(data) if kind is None or mime.is_text(kind) else None
+        if old is None:
+            raise ToolError(f"{label} is not a text, so it must not be changed here.")
+        if mode == "append":
+            between = "" if old.endswith("\n") or not old else "\n"
+            write_text(full, old + between + text, label)
+            return f"Added {_lines(text)} to {label}."
+        kept = self._keep_old(full, data)
+        write_text(full, text, label)
+        note = f" The old text was kept in {kept}." if kept else ""
+        return f"Replaced the text of {label}.{note}"
+
+    def _existing(self, full: str) -> str:
+        """The file that a model means if it leaves out the ending."""
+        folder, name = os.path.split(full)
+        if os.path.exists(full) or "." in name:
+            return full
+        try:
+            found = [entry for entry in os.listdir(folder) if entry.rpartition(".")[0] == name]
+        except OSError:
+            found = []
+        # Android opens files by their ending, so one without is of little use.
+        return os.path.join(folder, found[0] if len(found) == 1 else name + ".txt")
+
+    def _keep_old(self, full: str, data: bytes) -> str:
+        """Put a copy of a file away before a model replaces it."""
+        if not self.keep:
+            return ""
+        os.makedirs(self.keep, mode=0o700, exist_ok=True)
+        moment = time.strftime("%Y-%m-%d %H-%M-%S")
+        path = os.path.join(self.keep, f"{moment} {os.path.basename(full)}")
+        count = 1
+        while os.path.exists(path):
+            count += 1
+            path = os.path.join(self.keep, f"{moment} ({count}) {os.path.basename(full)}")
+        with open(path, "wb") as file:
+            file.write(data)
+        room = MAX_KEPT_BYTES
+        for index, old in enumerate(sorted(os.listdir(self.keep), reverse=True)):
+            old_path = os.path.join(self.keep, old)
+            room -= os.path.getsize(old_path)
+            if index >= MAX_KEPT or (room < 0 and index > 0):
+                os.unlink(old_path)
+        return path
+
+    def search_files(self, text: str, ctx: Context, folder: str = "") -> str:
+        """
+        Args:
+            text: One or more words
+            folder: Search only here
+        """
+        from .search import search
+
+        if folder.strip() in ("", "/", ".", "*"):
+            places = [(shared, "") for shared in self.folders]
+        else:
+            places = [self.find(folder)]
+        return search(places, text, ctx, self.max_text)
+
+
+def write_text(full: str, text: str, label: str) -> None:
+    """Write a file so that it always has either the old or the new content."""
+    data = text.encode("utf-8", "replace")
+    temporary = f"{os.path.dirname(full)}/.{os.path.basename(full)[:100]}.{os.getpid()}.new"
+    try:
+        try:
+            _write(temporary, data)
+            if os.path.exists(full):  # a program should stay one
+                os.chmod(temporary, os.stat(full).st_mode & 0o777)
+            os.replace(temporary, full)
+        except PermissionError:
+            # Android allows only pictures in the folder for pictures, not even
+            # for a moment something else. So do without this precaution.
+            _write(full, data)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    except OSError as exc:
+        raise explain(exc, label) from exc
+
+
+def _write(path: str, data: bytes) -> None:
+    with open(path, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _lines(text: str) -> str:
+    count = text.count("\n") + (not text.endswith("\n")) if text else 0
+    return "1 line" if count == 1 else f"{count} lines"

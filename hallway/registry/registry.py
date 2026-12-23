@@ -75,11 +75,15 @@ class Entry:
         self._schemas: dict[str, Schema] = {}
 
     def schema(self, field: str) -> Schema:
-        """The compiled schema in a field such as ``inputSchema``."""
+        """The compiled schema in a field such as ``inputSchema``.
+
+        It may also be one of the private facts, such as ``arguments``.
+        """
         if field not in self._schemas:
             from .schema import Schema
 
-            self._schemas[field] = Schema(self.definition[field])
+            known = self.definition if field in self.definition else self.extra
+            self._schemas[field] = Schema(known[field])
         return self._schemas[field]
 
     def _adopt(self, record: Record) -> None:
@@ -354,9 +358,12 @@ class Registry:
         if cursor is not None:
             from bisect import bisect_right
 
-            start = bisect_right(keys, _open_cursor(kind, cursor))
+            label, position = open_cursor(cursor)
+            if label != kind:
+                raise bad_cursor()
+            start = bisect_right(keys, position)
         chosen = keys[start : start + size]
-        following = _make_cursor(kind, chosen[-1]) if start + size < len(keys) else None
+        following = make_cursor(kind, chosen[-1]) if start + size < len(keys) else None
         return [catalog[key] for key in chosen], following
 
     def sources(self) -> list[Source]:
@@ -480,20 +487,26 @@ class Registry:
         self._announce(changed)
 
 
-def _make_cursor(kind: str, key: str) -> str:
+def make_cursor(label: str, position: str) -> str:
+    """Where to continue, in a form that clients pass back as it is."""
     from base64 import urlsafe_b64encode
 
-    return urlsafe_b64encode(f"{kind} {key}".encode()).decode().rstrip("=")
+    return urlsafe_b64encode(f"{label} {position}".encode()).decode().rstrip("=")
 
 
-def _open_cursor(kind: str, cursor: Any) -> str:
+def open_cursor(cursor: Any) -> tuple[str, str]:
+    """The label and the position in a cursor that a client sent."""
     from base64 import urlsafe_b64decode
 
     try:
         text = urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
-        found, separator, key = text.partition(" ")
-        if found == kind and separator:
-            return key
     except (TypeError, ValueError):
-        pass
-    raise RpcError(jsonrpc.INVALID_PARAMS, "Invalid params: unknown cursor")
+        raise bad_cursor() from None
+    label, separator, position = text.partition(" ")
+    if not separator:
+        raise bad_cursor()
+    return label, position
+
+
+def bad_cursor() -> RpcError:
+    return RpcError(jsonrpc.INVALID_PARAMS, "Invalid params: unknown cursor")

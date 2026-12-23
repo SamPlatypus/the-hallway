@@ -12,7 +12,7 @@ import signal
 import sys
 import time
 
-from ..errors import CannotAsk, ControlFlow, RpcError, ToolError
+from ..errors import CannotAsk, ControlFlow, NotFound, RpcError, ToolError
 from ..kit.context import Context, ContextLink
 from ..kit.failure import explain, trace
 from ..kit.item import collect, describe
@@ -143,7 +143,8 @@ class Worker:
             item = self._items.get((message["kind"], message["key"]))
             if item is None:
                 raise ToolError(f"{message['key']} has just been removed.")
-            outcome = {"done": item.handle(message["params"], Context(link))}
+            work = getattr(item, message["action"])
+            outcome = {"done": work(message["params"], Context(link))}
         except Suspended:
             outcome = {"suspended": True}
         except Stopped:
@@ -182,6 +183,8 @@ class Worker:
             return {"error": str(refusal)}
         if isinstance(exc, CannotAsk):
             return {"error": str(exc), "missing": exc.capability}
+        if isinstance(exc, NotFound):
+            return {"error": str(exc), "absent": True}
         if isinstance(exc, ToolError):
             return {"error": str(exc)}
         return {"error": explain(exc), "trace": trace(exc)}
@@ -209,6 +212,9 @@ class _Link(ContextLink):
         from ..kit.content import plain
 
         self._channel.send({"log": [level, plain(data)]})
+
+    def updated(self, uri: str) -> None:
+        self._channel.send({"updated": uri})
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         # While the user thinks, the time does not count.

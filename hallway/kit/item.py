@@ -34,8 +34,27 @@ class Item:
         """What the server needs to know but clients do not. Must be JSON."""
         return {}
 
+    # Whatever a server may ask an item for is one of the following. All of them
+    # take and return JSON, because they may run in another process.
+
     def handle(self, params: dict[str, Any], context: Context) -> dict[str, Any]:
         """Do the work and return a result in the form of the protocol."""
+        raise NotImplementedError
+
+    def complete(self, params: dict[str, Any], context: Context) -> dict[str, Any]:
+        """Suggest values for an argument: ``{"values": [...], "ranked": bool}``.
+
+        ``params`` are the name of the ``argument``, the ``value`` that was typed
+        so far, and the other ``arguments`` that are known already.
+        """
+        raise NotImplementedError
+
+    def enumerate(self, params: dict[str, Any], context: Context) -> dict[str, Any]:
+        """List what a template stands for: ``{"resources": [...], "next": ...}``.
+
+        ``params`` are the ``size`` of the page and what ``next`` was before, as
+        ``after``.
+        """
         raise NotImplementedError
 
 
@@ -85,3 +104,28 @@ def collect(module: ModuleType) -> list[Item]:
     # A class stands for itself unless the module has made an object of it.
     made = {type(item) for item in found}
     return found + [cls() for cls in classes if cls not in made]
+
+
+def finish(value: Any) -> Any:
+    """What a function returned. Waits for it if the function was ``async``."""
+    if not hasattr(value, "__await__"):
+        return value
+    import asyncio
+
+    async def wait() -> Any:
+        return await value
+
+    return asyncio.run(wait())
+
+
+def snake_case(name: str) -> str:
+    """Turn ``WordCount`` into ``word_count``."""
+    letters = []
+    for index, letter in enumerate(name):
+        # "HTTPStatus" becomes "http_status", not "h_t_t_p_status".
+        starts_word = letter.isupper() and index > 0
+        inside = starts_word and name[index - 1].isupper()
+        if starts_word and (not inside or name[index + 1 : index + 2].islower()):
+            letters.append("_")
+        letters.append(letter.lower())
+    return "".join(letters)

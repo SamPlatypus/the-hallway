@@ -45,11 +45,17 @@ def create(folder: str, name: str, template: str = "basic", *, test: bool = Fals
     for path in files:
         if os.path.exists(path):
             raise ScaffoldError(f"{path} exists already")
-    camel = "".join(word.capitalize() for word in name.split("_"))
+    names = {
+        "my_tool": name,
+        "MyTool": "".join(word.capitalize() for word in name.split("_")),
+        "my-tool": name.replace("_", "-"),
+    }
     for path, source in files.items():
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "x", encoding="utf-8") as file:
-            file.write(source.replace("my_tool", name).replace("MyTool", camel))
+            for old, new in names.items():
+                source = source.replace(old, new)  # noqa: PLW2901
+            file.write(source)
     return list(files)
 
 

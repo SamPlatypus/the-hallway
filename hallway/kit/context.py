@@ -39,6 +39,9 @@ class ContextLink:
     def log(self, level: str, data: Any) -> None:
         raise NotImplementedError
 
+    def updated(self, uri: str) -> None:
+        raise NotImplementedError
+
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         """Send requests to the client and return its answers."""
         raise NotImplementedError
@@ -93,6 +96,10 @@ class Context:
     def log(self, message: Any, level: str = "info") -> None:
         """Send a note to the client. Anything that JSON knows will do."""
         self._link.log(level, message)
+
+    def updated(self, uri: str) -> None:
+        """Tell everybody who follows a resource that its content has changed."""
+        self._link.updated(uri)
 
     # -- asking ----------------------------------------------------------
 

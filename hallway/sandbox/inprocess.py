@@ -107,9 +107,11 @@ class InProcess:
         seconds = message["seconds"]
         link = RequestLink(request, self.label, self._data_dir, seconds)
         context = Context(link)
-        found = item
+        work = getattr(item, message["action"])
         try:
-            result = self._run(lambda: found.handle(message["params"], context), link, request)
+            result: dict[str, Any] | None = self._run(
+                lambda: work(message["params"], context), link, request
+            )
         except (ControlFlow, RpcError, ToolError):
             raise
         except BaseException as exc:

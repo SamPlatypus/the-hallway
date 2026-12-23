@@ -35,7 +35,8 @@ _EVENTS = 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000000
 class Watcher:
     """Calls ``callback`` on the reactor thread soon after something changed.
 
-    When it polls, it cannot tell, and calls every time.
+    It also does so once it has begun, because something may have changed just
+    before. When it polls, it cannot tell, and calls every time.
     """
 
     def __init__(self, reactor: Reactor, callback: Callable[[], object]) -> None:
@@ -44,6 +45,7 @@ class Watcher:
         self._directories: Callable[[], list[str]] = list
         self._libc: Any = None
         self._fd = -1
+        self._watched: dict[str, int] = {}
         self._timer: Timer | None = None
         self._active = False
 
@@ -61,7 +63,16 @@ class Watcher:
             self._reactor.call(self._end)
             self._reactor.release()
 
+    def refresh(self) -> None:
+        """``directories`` returns something else now."""
+        self._reactor.call(self._look_again)
+
     # -- on the reactor thread -------------------------------------------
+
+    def _look_again(self) -> None:
+        if self._fd >= 0:
+            self._add_directories()
+            self._callback()
 
     def _begin(self) -> None:
         if not self._active:
@@ -69,6 +80,7 @@ class Watcher:
         self._fd = self._open()
         if self._fd >= 0 and self._add_directories():
             self._reactor.watch(self._fd, selectors.EVENT_READ, self._on_event)
+            self._callback()
         else:
             _log.debug("polling for changes every %s seconds", POLL_SECONDS)
             self._close()
@@ -96,14 +108,22 @@ class Watcher:
             self._reactor.unwatch(self._fd)
             os.close(self._fd)
             self._fd = -1
+            self._watched.clear()
 
     def _add_directories(self) -> bool:
         """Returns False if one of them cannot be watched."""
-        # Adding a directory again has no effect.
-        return all(
-            self._libc.inotify_add_watch(self._fd, os.fsencode(path), _EVENTS) >= 0
-            for path in self._directories()
-        )
+        wanted = self._directories()
+        for path in self._watched.keys() - set(wanted):
+            self._libc.inotify_rm_watch(self._fd, self._watched.pop(path))
+        works = True
+        for path in wanted:
+            # Adding a directory again has no effect, unless it is a new one.
+            watch = self._libc.inotify_add_watch(self._fd, os.fsencode(path), _EVENTS)
+            if watch >= 0:
+                self._watched[path] = watch
+            else:
+                works = False
+        return works
 
     def _on_event(self, _events: int) -> None:
         try:

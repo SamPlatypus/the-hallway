@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import itertools
-import queue
 import threading
-import time
 
 from .. import __version__, log
 from ..errors import HallwayError, RpcError, TransportError
@@ -636,7 +635,9 @@ class Subscription:
         self.error: Exception | None = None
         self._client = client
         self._open = threading.Event()
-        self._events: queue.SimpleQueue[tuple[str, dict[str, Any]] | None] = queue.SimpleQueue()
+        # Not a queue.SimpleQueue: in Python 3.10, its get(timeout=0) can block.
+        self._news = threading.Condition()
+        self._events: collections.deque[tuple[str, dict[str, Any]]] = collections.deque()
 
     def _wait_until_open(self, timeout: float) -> None:
         if not self._open.wait(timeout):
@@ -651,26 +652,22 @@ class Subscription:
             self.honored = honored if isinstance(honored, dict) else {}
             self._open.set()
         else:
-            self._events.put((method, params))
+            with self._news:
+                self._events.append((method, params))
+                self._news.notify()
 
     def _end(self, error: Exception | None) -> None:
-        self.closed = True
-        self.error = error
+        with self._news:
+            self.closed = True
+            self.error = error
+            self._news.notify_all()
         self._open.set()
-        self._events.put(None)
 
     def get(self, timeout: float | None = None) -> tuple[str, dict[str, Any]] | None:
         """The next event, or ``None`` on timeout or after the end."""
-        deadline = None if timeout is None else time.monotonic() + timeout
-        try:
-            event = self._events.get(
-                timeout=None if deadline is None else max(0.0, deadline - time.monotonic())
-            )
-        except queue.Empty:
-            return None
-        if event is None:
-            self._events.put(None)  # keep reporting the end
-        return event
+        with self._news:
+            self._news.wait_for(lambda: self._events or self.closed, timeout)
+            return self._events.popleft() if self._events else None
 
     def __iter__(self) -> Iterator[tuple[str, dict[str, Any]]]:
         while True:

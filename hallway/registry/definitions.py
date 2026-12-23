@@ -154,10 +154,9 @@ class DefinitionError(HallwayError):
     """A definition is wrong. The message says what and where."""
 
 
-def check(kind: str, definition: dict[str, Any]) -> dict[str, Any]:
-    """Return an independent copy of a definition if it is correct."""
-    from .headers import InvalidHeaderMapping, header_parameters
-    from .schema import Schema, SchemaError
+def check_shape(kind: str, definition: Any) -> str:
+    """Raise :class:`DefinitionError` if fields are wrong. Returns a label."""
+    from .schema import Schema
 
     if kind not in KINDS:
         raise DefinitionError(f"unknown kind of definition {kind!r}")
@@ -168,6 +167,15 @@ def check(kind: str, definition: dict[str, Any]) -> dict[str, Any]:
     label = f"{kind} {key!r}" if key else f"a {kind}"
     if problems:
         raise DefinitionError(f"{label}: " + "; ".join(str(problem) for problem in problems))
+    return label
+
+
+def check(kind: str, definition: dict[str, Any]) -> dict[str, Any]:
+    """Return an independent copy of a definition if it is correct."""
+    from .headers import InvalidHeaderMapping, header_parameters
+    from .schema import Schema, SchemaError
+
+    label = check_shape(kind, definition)
     try:
         text = json.dumps(definition, allow_nan=False)
     except (TypeError, ValueError, RecursionError) as exc:
@@ -185,6 +193,13 @@ def check(kind: str, definition: dict[str, Any]) -> dict[str, Any]:
             header_parameters(definition["inputSchema"])
         except InvalidHeaderMapping as exc:
             raise DefinitionError(f"{label}: inputSchema: {exc}") from None
+    elif kind == TEMPLATE:
+        from ..protocol.uri_template import Template, TemplateError
+
+        try:
+            Template(definition["uriTemplate"])
+        except TemplateError as exc:
+            raise DefinitionError(f"{label}: {exc}") from None
     elif kind == PROMPT:
         names = [argument["name"] for argument in definition.get("arguments", ())]
         for name in names:

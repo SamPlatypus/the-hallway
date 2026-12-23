@@ -91,10 +91,16 @@ class ServerCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, path, ignore_errors=True)
         return path
 
-    def assertLogged(self, fragment, level=None):
-        for entry_level, _component, message in self.log:
-            if fragment in message and level in (None, entry_level):
-                return
+    def assertLogged(self, fragment, level=None, seconds=2.0):
+        """Another thread may be about to log it, so this waits a little."""
+        patience = time.monotonic() + seconds
+        while True:
+            for entry_level, _component, message in list(self.log):
+                if fragment in message and level in (None, entry_level):
+                    return
+            if time.monotonic() > patience:
+                break
+            time.sleep(0.01)
         entries = "\n".join(" ".join(entry) for entry in self.log)
         self.fail(f"nothing logged contains {fragment!r}:\n{entries}")
 

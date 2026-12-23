@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     PathLike = str | os.PathLike[str]
 
 _MAX_DEPTH = 80
+#: Halves of surrogate pairs. They are not text, and most clients refuse them.
+_HALF_PAIRS = re.compile("[\ud800-\udfff]")
 
 
 class Content:
@@ -225,6 +227,27 @@ def blocks(value: Any) -> list[dict[str, Any]]:
     if isinstance(value, (list, tuple)) and any(isinstance(item, Content) for item in value):
         return [block for item in value for block in blocks(item)]
     return [{"type": "text", "text": json.dumps(plain(value), ensure_ascii=False)}]
+
+
+def contents(value: Any, uri: str, mime_type: str | None = None) -> list[dict[str, Any]]:
+    """What a resource returned, as the ``contents`` of a ``ReadResourceResult``."""
+    if isinstance(value, (list, tuple)) and any(isinstance(item, Content) for item in value):
+        return [piece for item in value for piece in contents(item, uri, mime_type)]
+    if isinstance(value, Embedded):
+        piece: dict[str, Any] = value.to_dict()["resource"]
+        return [piece]
+    if isinstance(value, _Media):
+        value, mime_type = value.data, value.mime_type
+    elif isinstance(value, Text):
+        value = value.text
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        mime_type = mime_type or "application/octet-stream"
+        return [{"uri": uri, "mimeType": mime_type, "blob": _base64(bytes(value))}]
+    if isinstance(value, str):
+        text = _HALF_PAIRS.sub("\ufffd", value)
+        return [{"uri": uri, "mimeType": mime_type or "text/plain", "text": text}]
+    text = json.dumps(plain(value), ensure_ascii=False)
+    return [{"uri": uri, "mimeType": mime_type or "application/json", "text": text}]
 
 
 def plain(value: Any, _depth: int = 0) -> Any:

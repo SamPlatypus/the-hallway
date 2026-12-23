@@ -10,6 +10,7 @@ import time
 from .. import log
 from ..app import Hallway, Home
 from ..errors import HallwayError, RpcError
+from . import sharing
 from .terminal import answer_form, answer_sample, answer_url, report, styled, wrap
 
 TYPE_CHECKING = False
@@ -20,12 +21,15 @@ if TYPE_CHECKING:
     from ..registry.registry import Entry
 
 
-def _app(options: argparse.Namespace) -> Hallway:
+def open_app(options: argparse.Namespace) -> Hallway:
+    """A server like the one that ``serve`` runs, but for a single command."""
     if not options.log:
         log.configure("info", report)
     app = Hallway(home=options.home or "", builtin=True, calls_per_minute=0)
     assert app.home is not None
     app.home.create()
+    if hasattr(options, "read"):
+        sharing.apply(app, options)
     return app
 
 
@@ -135,7 +139,11 @@ def _check_plugin(folder: Any, path: str, names: dict[tuple[str, str], str], kin
 def _describe(kind: str, key: str, definition: dict[str, Any]) -> None:
     print()
     if kind != "tool":
-        print(f"  {styled(key, 'bold')} ({kind})")
+        print(f"  {styled(key, 'bold')} ({'resource' if kind == 'template' else kind})")
+        if definition.get("description"):
+            print(wrap(definition["description"], "    "))
+        else:
+            print(styled(wrap("* Say in a docstring what it is.", "    "), "yellow"))
         return
     from ..tools.advice import advice, tokens
 
@@ -157,7 +165,7 @@ def _describe(kind: str, key: str, definition: dict[str, Any]) -> None:
 
 def call(options: argparse.Namespace) -> int:
     arguments = _parse_arguments(options.arguments, options.json)
-    app = _app(options)
+    app = open_app(options)
     interactive = sys.stdin is not None and sys.stdin.isatty()
     piped = {"on_elicit": answer_form, "on_url": answer_url, "on_sample": answer_sample}
     with app, app.client(**piped, on_log=_show_log, log_level="debug") as client:
@@ -227,16 +235,16 @@ def _show_log(params: dict[str, Any]) -> None:
 # -- tools, enable, disable ----------------------------------------------
 
 
-def _all_tools(app: Hallway) -> list[Entry]:
-    """Every tool, including those that are switched off."""
-    found = [entry for s in app.registry.sources() for entry in s.entries if entry.kind == "tool"]
+def everything(app: Hallway, *kinds: str) -> list[Entry]:
+    """All tools, resources and so on, including those that are switched off."""
+    found = [entry for s in app.registry.sources() for entry in s.entries if entry.kind in kinds]
     return sorted(found, key=lambda entry: entry.key)
 
 
 def tools(options: argparse.Namespace) -> int:
-    app = _app(options)
+    app = open_app(options)
     with app:
-        entries = _all_tools(app)
+        entries = everything(app, "tool")
         if options.json:
             shown = [entry.definition for entry in app.registry.entries("tool")]
             print(json.dumps(shown, ensure_ascii=False, indent=2))
@@ -247,7 +255,12 @@ def tools(options: argparse.Namespace) -> int:
             text = entry.definition.get("description", "").split("\n")[0]
             line = f"{entry.key:<{wide}}  {text if enabled else 'switched off'}"
             print(line if enabled else styled(line, "dim"))
-        errors = app.registry.status()["errors"]
+        return show_failures(app)
+
+
+def show_failures(app: Hallway) -> int:
+    """Mention plugins that cannot be loaded. Returns the exit code."""
+    errors = app.registry.status()["errors"]
     for path, error in errors.items():
         text = f"{os.path.basename(path)} cannot be loaded: {error}"
         print(styled(text, "red", sys.stderr), file=sys.stderr)
@@ -263,10 +276,23 @@ def disable(options: argparse.Namespace) -> int:
 
 
 def _switch(options: argparse.Namespace, on: bool) -> int:
-    app = _app(options)
+    from ..registry.definitions import KINDS
+
+    app = open_app(options)
     with app:
-        if options.tool not in [entry.key for entry in _all_tools(app)]:
-            raise HallwayError(f"there is no tool named {options.tool}")
-        app.registry.set_enabled("tool", options.tool, on)
-    print(f"{options.tool} is {'available again' if on else 'switched off'}.")
+        kinds = [entry.kind for entry in everything(app, *KINDS) if entry.key == options.name]
+        is_known = bool(kinds)
+        if not is_known:
+            # It may exist only in a server with certain options, such as --phone.
+            if "://" in options.name:
+                kinds = ["template" if "{" in options.name else "resource"]
+            else:
+                kinds = ["tool", "prompt"]
+            if on and all(app.registry.is_enabled(kind, options.name) for kind in kinds):
+                raise HallwayError(f"there is nothing named {options.name}")
+        for kind in kinds:
+            app.registry.set_enabled(kind, options.name, on)
+    print(f"{options.name} is {'available again' if on else 'switched off'}.")
+    if not is_known:
+        print("There is nothing with this name now, but maybe with other options, such as --phone.")
     return 0

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         ConfigError as ConfigError,
         HallwayError as HallwayError,
         LifecycleError as LifecycleError,
+        NotFound as NotFound,
         RpcError as RpcError,
         ToolError as ToolError,
     )
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
     from .registry.definitions import DefinitionError as DefinitionError
     from .registry.folder import Folder as Folder
     from .registry.registry import Entry as Entry, Registry as Registry
+    from .resources.feature import Resources as Resources
+    from .resources.resource import Resource as Resource, resource as resource
     from .sandbox.plugins import PluginFolder as PluginFolder
     from .sandbox.pool import Sandbox as Sandbox, SandboxLimits as SandboxLimits
     from .server.core import Limits as Limits, Server as Server
@@ -60,8 +63,11 @@ _EXPORTS = {
     "LifecycleError": "hallway.errors",
     "Limits": "hallway.server.core",
     "Link": "hallway.kit.content",
+    "NotFound": "hallway.errors",
     "PluginFolder": "hallway.sandbox.plugins",
     "Registry": "hallway.registry.registry",
+    "Resource": "hallway.resources.resource",
+    "Resources": "hallway.resources.feature",
     "Result": "hallway.kit.content",
     "RpcError": "hallway.errors",
     "Sandbox": "hallway.sandbox.pool",
@@ -73,6 +79,7 @@ _EXPORTS = {
     "ToolError": "hallway.errors",
     "Tools": "hallway.tools.feature",
     "UnixTransport": "hallway.transport.unix",
+    "resource": "hallway.resources.resource",
     "tool": "hallway.tools.tool",
 }
 

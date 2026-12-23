@@ -6,13 +6,14 @@ inside the process; it needs nothing but ``os.read`` and ``os.write``.
 The server sends::
 
     {"path": ..., "needs": {...}, "describe": true, ...}      to set it up, once
-    {"kind": "tool", "key": ..., "params": {...}, "seconds": 30, ...}    a call
+    {"action": "handle", "kind": "tool", "key": ..., "params": {...}, ...}    a call
     {"answer": {...}}  {"refused": "text"}  {"stop": true}    after "ask"
 
 The process sends::
 
     {"ready": {...}}  {"failed": "text", "trace": "text"}     after the set-up
-    {"progress": [done, total, message]}  {"log": [level, data]}  {"ask": {...}}
+    {"progress": [done, total, message]}  {"log": [level, data]}  {"updated": uri}
+    {"ask": {...}}
     {"done": {...}}  {"error": "text", "trace": "text"}  {"rpc": {...}}  {"suspended": true}
 """
 

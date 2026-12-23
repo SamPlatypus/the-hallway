@@ -66,7 +66,10 @@ class PluginCase(ServerCase):
         return server
 
     def refresh(self):
-        self.registry.refresh(force=True)
+        registry = self.registry
+        registry.refresh(force=True)
+        # If another thread is at it, the call returns at once.
+        wait_until(lambda: not (registry._refresh_again or registry._refreshing.locked()))
 
     def names(self):
         self.refresh()

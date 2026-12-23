@@ -5,7 +5,11 @@ from __future__ import annotations
 import os
 
 from . import __version__
+from .registry.completion import Completion
 from .registry.registry import Registry
+from .resources.bridge import ResourceTools
+from .resources.feature import Resources
+from .resources.sharing import Sharing
 from .sandbox.pool import Sandbox
 from .server.core import Server
 from .tools.feature import Tools
@@ -73,8 +77,10 @@ class Hallway:
             app.run()
 
     With a ``home`` directory it also offers the plugins in there, and remembers
-    what the user has switched off. Its parts can be changed before it starts:
-    :attr:`server`, :attr:`registry`, :attr:`sandbox` and :attr:`tools`.
+    what the user has switched off. With :attr:`share`, clients can read files,
+    databases and more. The parts can be changed before the server starts:
+    :attr:`server`, :attr:`registry`, :attr:`sandbox`, :attr:`tools` and
+    :attr:`resources`.
     """
 
     def __init__(
@@ -85,6 +91,7 @@ class Hallway:
         home: str | None = None,
         plugins: Iterable[str] = (),
         builtin: bool = False,
+        resource_tools: bool = True,
         title: str | None = None,
         description: str | None = None,
         instructions: str | Callable[[], str | None] | None = None,
@@ -94,8 +101,9 @@ class Hallway:
     ) -> None:
         """
         ``plugins`` are more folders with plugins. ``builtin`` adds the tools
-        ``now`` and ``calculate``. ``tool_options`` are those of :class:`Tools`,
-        such as ``max_text`` and ``calls_per_minute``.
+        ``now`` and ``calculate``. ``resource_tools`` lets clients that only
+        know tools read resources too. ``tool_options`` are those of
+        :class:`Tools`, such as ``max_text`` and ``calls_per_minute``.
         """
         self.home = None if home is None else Home(home)
         self.server = Server(
@@ -110,13 +118,27 @@ class Hallway:
         self.server.mount(self.registry)
         self.sandbox = sandbox or Sandbox()
         folders = [os.path.abspath(os.path.expanduser(path)) for path in plugins]
+        data_dir = ""
         if self.home is not None:
             folders.insert(0, self.home.plugins)
-            tool_options.setdefault("data_dir", os.path.join(self.home.data, "_app"))
+            data_dir = os.path.join(self.home.data, "_app")
         for folder in folders:
             self._add_folder(folder)
-        self.tools = Tools(self.registry, **tool_options)
+        self.tools = Tools(self.registry, **{"data_dir": data_dir, **tool_options})
         self.server.mount(self.tools)
+        self.resources = Resources(self.registry, data_dir=data_dir)
+        self.server.mount(self.resources)
+        if resource_tools:
+            self.server.mount(ResourceTools(self.resources, max_text=self.tools.max_text))
+        self.server.mount(Completion(self.registry))
+        #: Shares folders, databases, web services and facts about the phone.
+        self.share = Sharing(
+            self.tools,
+            self.resources,
+            keep=os.path.join(data_dir, "replaced files") if data_dir else "",
+            closed=folders if self.home is None else [self.home.path, *folders],
+            data="" if self.home is None else self.home.data,
+        )
         if builtin:
             from .tools import builtin as tools
 
@@ -151,6 +173,26 @@ class Hallway:
                 return function
 
             return decorate if function is None else decorate(function)
+
+    if TYPE_CHECKING:
+
+        def resource(self, uri: str, /, **options: Any) -> Callable[[Function], Function]: ...
+
+    else:
+
+        def resource(self, uri, /, **options):
+            """Offer what a function returns as a resource.
+
+            ``uri`` is its address, or a template such as ``notes://{name}``. The
+            options are those of :class:`Resource`.
+            """
+            from .resources.resource import FunctionResource
+
+            def decorate(function):
+                self.resources.add(FunctionResource(uri, function, **options))
+                return function
+
+            return decorate
 
     # -- running ---------------------------------------------------------
 

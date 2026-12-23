@@ -7,6 +7,7 @@ import sys
 
 from .. import log
 from ..app import Hallway
+from . import sharing
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -26,6 +27,7 @@ def serve(options: argparse.Namespace) -> int:
     home = app.home
     assert home is not None
     home.create()
+    sharing.apply(app, options)
     if streams is not None:
         from ..transport.stdio import StdioTransport
 

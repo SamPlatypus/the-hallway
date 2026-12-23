@@ -13,6 +13,7 @@ import time
 from .. import log
 from ..errors import ControlFlow, NoAnswer, RequestCancelled, RpcError, ToolError
 from ..registry.registry import Entry
+from ..server.interact import MAY_ASK
 from .context import Context, ContextLink
 from .failure import duration, explain, trace
 from .item import items_of
@@ -35,10 +36,14 @@ _log = log.get("app")
 _MAX_HANGING = 3
 #: How often to look whether the user has answered.
 _ASKING_SECONDS = 1.0
+#: Lists and suggestions have to come sooner than results.
+SHORT_SECONDS = 10.0
 
 
 def abilities(request: RequestContext) -> frozenset[str]:
     """What the client can be asked for."""
+    if request.method not in MAY_ASK:
+        return frozenset()
     wanted = (("elicitation", "form"), ("sampling", None), ("roots", None))
     return frozenset(name for name, mode in wanted if request.client_supports(name, mode))
 
@@ -74,6 +79,10 @@ class RequestLink(ContextLink):
 
         self._continue()
         self._request.log(level, plain(data), self._name)
+
+    def updated(self, uri: str) -> None:
+        self._continue()
+        self._request.server.hub.resource_updated(uri)
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         self._continue()
@@ -141,26 +150,34 @@ def run_with_limit(
 class InlineTarget:
     """Carries out the calls for one item of the application."""
 
-    __slots__ = ("_data_dir", "_hanging", "_item", "_seconds")
+    __slots__ = ("_hanging", "_item", "_seconds", "data_dir")
 
     def __init__(self, item: Item, *, data_dir: str = "", seconds: float | None = None) -> None:
         self._item = item
-        self._data_dir = data_dir
+        self.data_dir = data_dir
         self._seconds = item.extra().get("timeout", seconds) or None
         self._hanging: list[threading.Thread] = []
 
-    def serve(self, params: dict[str, Any], request: RequestContext) -> dict[str, Any]:
+    def serve(
+        self, params: dict[str, Any], request: RequestContext, action: str = "handle"
+    ) -> dict[str, Any]:
+        """Let the item do its work, or another ``action`` of an :class:`Item`."""
         item = self._item
+        work = getattr(item, action)
+        seconds = self._seconds
+        if seconds is not None and action != "handle":
+            seconds = min(seconds, SHORT_SECONDS)
         self._hanging = [thread for thread in self._hanging if thread.is_alive()]
         if len(self._hanging) >= _MAX_HANGING:
             raise ToolError(f"{item.key} cannot be used, because earlier calls never ended.")
-        link = RequestLink(request, item.key, self._data_dir, self._seconds)
+        link = RequestLink(request, item.key, self.data_dir, seconds)
         context = Context(link)
         try:
-            if self._seconds is None:
-                return item.handle(params, context)
-            result = run_with_limit(
-                lambda: item.handle(params, context), link, request.cancel, self._hanging.append
+            if seconds is None:
+                found: dict[str, Any] = work(params, context)
+                return found
+            result: dict[str, Any] | None = run_with_limit(
+                lambda: work(params, context), link, request.cancel, self._hanging.append
             )
         except (ControlFlow, RpcError, ToolError):
             raise
@@ -168,7 +185,7 @@ class InlineTarget:
             _log.warning("%s failed\n%s", item.key, trace(exc))
             raise ToolError(explain(exc)) from None
         if result is None:
-            raise ToolError(f"{item.key} took longer than {duration(self._seconds)}.")
+            raise ToolError(f"{item.key} took longer than {duration(seconds)}.")
         return result
 
 
@@ -232,9 +249,9 @@ class Shelf:
     def publish(self) -> None:
         """Make everything visible to clients. Happens when the server starts."""
         with self._lock:
-            if not self._items and not self._is_published:
-                return
+            was_published, self._is_published = self._is_published, True
+            if not self._items and not was_published:
+                return  # but whatever is added from now on will be visible
             server = self._registry.server
             name = server.name if server is not None else "app"
             self._registry.publish(f"{name}/{self._group}", self._entries())
-            self._is_published = True

@@ -12,10 +12,11 @@ import threading
 from .. import log
 from ..errors import RpcError
 from ..protocol import jsonrpc, versions
+from ..protocol.uri import normalize
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from typing import Any
 
     from .connection import Connection
@@ -47,9 +48,21 @@ class _Listener:
         self.uris = uris
 
 
-def covers(subscribed: str, changed: str) -> bool:
-    """A subscription to a directory also covers what is inside it."""
-    return changed == subscribed or changed.startswith(subscribed.rstrip("/") + "/")
+def covered_as(subscribed: Iterable[str], changed: str) -> str | None:
+    """What to call a changed resource, if one of the subscriptions covers it.
+
+    A subscription to a directory also covers what is inside it. A client may
+    write an address differently, and then expects to see its own spelling.
+    """
+    changed = normalize(changed)
+    inside = None
+    for uri in subscribed:
+        usual = normalize(uri)
+        if usual == changed:
+            return uri
+        if changed.startswith(usual.rstrip("/") + "/"):
+            inside = changed
+    return inside
 
 
 class Hub:
@@ -62,6 +75,8 @@ class Hub:
         self._offered: set[str] = set()
         self._watchers: list[Callable[[], object]] = []
         self._max_uris = max_uris
+        #: Tells whether there is a resource with this address.
+        self.knows: Callable[[str], bool] = lambda uri: True
 
     # -- what the server can report --------------------------------------
 
@@ -80,11 +95,19 @@ class Hub:
     def wanted(self, kind: str) -> bool:
         """Whether any client would receive an event of this kind."""
         with self._lock:
-            if any(kind in entry.kinds for entry in self._listeners.values()):
+            if self.asked_for(kind):
                 return True
             if kind == RESOURCE_UPDATES:
                 return bool(self.watched_uris())
             return bool(self._legacy)
+
+    def asked_for(self, kind: str) -> bool:
+        """Whether a client has named this kind of event.
+
+        Legacy clients cannot. They hear about every changed list.
+        """
+        with self._lock:
+            return any(kind in entry.kinds for entry in self._listeners.values())
 
     def watched_uris(self) -> set[str]:
         with self._lock:
@@ -121,7 +144,7 @@ class Hub:
                 'Invalid params: "resourceSubscriptions" must be a list of URIs',
             )
         if RESOURCE_UPDATES in self._offered and uris:
-            uris = list(dict.fromkeys(uris))[: self._max_uris]
+            uris = [uri for uri in dict.fromkeys(uris[: self._max_uris]) if self.knows(uri)]
             honored["resourceSubscriptions"] = uris
         else:
             uris = []
@@ -215,15 +238,17 @@ class Hub:
         sent = 0
         with self._lock:
             for entry in self._listeners.values():
-                if any(covers(wanted, uri) for wanted in entry.uris):
-                    params = {"_meta": {versions.META_SUBSCRIPTION_ID: entry.ctx.id}, "uri": uri}
-                    sent += entry.ctx.notify(method, params, key=(method, uri, id(entry.ctx)))
+                name = covered_as(entry.uris, uri)
+                if name is not None:
+                    params = {"_meta": {versions.META_SUBSCRIPTION_ID: entry.ctx.id}, "uri": name}
+                    sent += entry.ctx.notify(method, params, key=(method, name, id(entry.ctx)))
             for connection in self._legacy:
                 session = connection.legacy
-                if session and any(covers(wanted, uri) for wanted in session.subscriptions):
-                    payload = jsonrpc.encode(jsonrpc.notification(method, {"uri": uri}))
+                name = None if session is None else covered_as(session.subscriptions, uri)
+                if name is not None:
+                    payload = jsonrpc.encode(jsonrpc.notification(method, {"uri": name}))
                     sent += connection.standalone.send(
-                        payload, jsonrpc.NOTIFICATION, key=(method, uri)
+                        payload, jsonrpc.NOTIFICATION, key=(method, name)
                     )
         return sent
 

@@ -47,22 +47,26 @@ def _discard_output() -> None:
 def _parser() -> argparse.ArgumentParser:
     import argparse
 
+    from . import sharing
+
     parser = argparse.ArgumentParser(
         prog="hallway", description="Local tools for the language model on your phone."
     )
     parser.add_argument("--version", action="version", version=f"hallway {__version__}")
     commands = parser.add_subparsers(title="commands", metavar="COMMAND", required=True)
 
-    def command(name: str, run: str, text: str) -> Any:
+    def command(name: str, run: str, text: str, *, shares: bool = False) -> Any:
         found = commands.add_parser(name, help=text, description=text)
         found.set_defaults(run=_lazy(run))
         found.add_argument(
             "--home", metavar="DIR", help="where plugins and settings are (default: ~/.hallway)"
         )
         found.add_argument("--log", choices=list(log.LEVELS), help="how much to report on stderr")
+        if shares:
+            sharing.add_options(found)
         return found
 
-    serve = command("serve", "serve:serve", "Run the server.")
+    serve = command("serve", "serve:serve", "Run the server.", shares=True)
     serve.add_argument(
         "--stdio", action="store_true", help="talk to the program that started it (default)"
     )
@@ -90,19 +94,29 @@ def _parser() -> argparse.ArgumentParser:
     check = command("check", "develop:check", "Load plugins and point out what could be better.")
     check.add_argument("plugins", nargs="*", metavar="PLUGIN", help="names or files (default: all)")
 
-    call = command("call", "develop:call", "Use a tool, the way a language model does.")
+    call = command(
+        "call", "develop:call", "Use a tool, the way a language model does.", shares=True
+    )
     call.add_argument("tool")
     call.add_argument("arguments", nargs="*", metavar="NAME=VALUE")
     call.add_argument("--json", metavar="OBJECT", help="all arguments as a JSON object")
     call.add_argument("--raw", action="store_true", help="show the whole result as JSON")
 
-    tools = command("tools", "develop:tools", "List all tools.")
+    tools = command("tools", "develop:tools", "List all tools.", shares=True)
     tools.add_argument("--json", action="store_true", help="show the complete definitions")
 
-    enable = command("enable", "develop:enable", "Offer a tool again.")
-    disable = command("disable", "develop:disable", "Hide a tool from language models.")
+    resources = command("resources", "read:resources", "List what clients can read.", shares=True)
+    resources.add_argument("search", nargs="?", default="", help="show only what contains this")
+    resources.add_argument("--json", action="store_true", help="show the complete definitions")
+
+    read = command("read", "read:read", "Read a resource, the way an app does.", shares=True)
+    read.add_argument("uri", help="its address, such as notes://today")
+    read.add_argument("--raw", action="store_true", help="show the whole result as JSON")
+
+    enable = command("enable", "develop:enable", "Offer something again.")
+    disable = command("disable", "develop:disable", "Hide a tool or resource from clients.")
     for switch in (enable, disable):
-        switch.add_argument("tool")
+        switch.add_argument("name", help="the name of a tool, or the address of a resource")
     return parser
 
 

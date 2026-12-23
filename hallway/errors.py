@@ -35,6 +35,14 @@ class ToolError(HallwayError):
     """
 
 
+class NotFound(ToolError):
+    """What was asked for does not exist.
+
+    Raise it in a resource if there is nothing at the address. A
+    ``FileNotFoundError`` that nobody catches counts as the same.
+    """
+
+
 class CannotAsk(ToolError):
     """The app in use lacks something, such as a way to ask the user.
 

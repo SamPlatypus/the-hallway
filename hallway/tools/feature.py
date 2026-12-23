@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 
 from .. import log
@@ -11,7 +10,7 @@ from ..kit import content
 from ..kit.inline import Shelf
 from ..protocol import jsonrpc
 from ..registry import listing
-from ..throttle import Throttle
+from ..throttle import ClientThrottle
 from .checks import check_arguments, check_result
 
 TYPE_CHECKING = False
@@ -51,7 +50,7 @@ class Tools:
         self.repair = repair
         self._shelf = Shelf(registry, "tools", seconds=timeout)
         self._shelf.data_dir = data_dir
-        self._rate = _Rate(calls_per_minute)
+        self._throttle = ClientThrottle(calls_per_minute)
         self._server: Server | None = None
         #: Per tool: the entry it was found for and its header parameters.
         self._headers: dict[str, tuple[Entry, dict[str, tuple[str, ...]]]] = {}
@@ -123,7 +122,7 @@ class Tools:
             raise RpcError(jsonrpc.INVALID_PARAMS, self._unknown(name))
         started = time.monotonic()
         try:
-            self._rate.check(request.principal)
+            self._check_rate(request.principal)
             arguments = check_arguments(entry, arguments, repair=self.repair)
             result = entry.target.serve(arguments, request)
             check_result(entry, result)
@@ -138,41 +137,17 @@ class Tools:
             self._server.emit("tool", {"name": name, "failed": failed, "ms": milliseconds})
         return content.finish(result, request.protocol_version, self.max_text)
 
+    def _check_rate(self, client: str) -> None:
+        pause = self._throttle.wait(client)
+        if pause:
+            raise ToolError(
+                f"Too many tool calls in a short time. Wait {max(1, round(pause))} seconds, or "
+                "answer with what you know."
+            )
+
     def _unknown(self, name: str) -> str:
         from difflib import get_close_matches
 
         names = [entry.key for entry in self.registry.entries("tool")]
         similar = get_close_matches(name, names, n=1)
         return f"Unknown tool: {name}" + (f". Did you mean {similar[0]}?" if similar else "")
-
-
-class _Rate:
-    """Lets each client make a number of calls per minute, with small bursts."""
-
-    def __init__(self, per_minute: int) -> None:
-        self._interval = 60 / per_minute if per_minute else 0.0
-        self._burst = max(5.0, per_minute / 4)
-        self._lock = threading.Lock()
-        self._clients: dict[str, Throttle] = {}
-
-    def check(self, client: str) -> None:
-        if not self._interval:
-            return
-        with self._lock:
-            throttle = self._clients.get(client)
-            if throttle is None:
-                self._forget_idle()
-                throttle = self._clients[client] = Throttle(self._interval, self._burst)
-            if throttle.allows():
-                return
-            seconds = max(1, round(throttle.wait))
-        raise ToolError(
-            f"Too many tool calls in a short time. Wait {seconds} seconds, or answer with what "
-            "you know."
-        )
-
-    def _forget_idle(self) -> None:
-        if len(self._clients) >= 100:
-            for client, throttle in list(self._clients.items()):
-                if throttle.is_unused:
-                    del self._clients[client]

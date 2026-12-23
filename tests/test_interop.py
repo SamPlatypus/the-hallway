@@ -6,8 +6,11 @@ memory than Hallway, so this is not meant to run on the phone.
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
+import warnings
+from base64 import b64decode
 
 from .conformance.server import build
 from .support import ROOT, TOKEN, ServerCase
@@ -15,10 +18,17 @@ from .support import ROOT, TOKEN, ServerCase
 try:
     import anyio
     import httpx2 as httpx
-    from mcp import StdioServerParameters
+    from mcp import MCPError, StdioServerParameters
     from mcp.client import Client
     from mcp.client.streamable_http import streamable_http_client
-    from mcp_types import CreateMessageResult, ElicitResult, ListRootsResult, Root, TextContent
+    from mcp_types import (
+        CreateMessageResult,
+        ElicitResult,
+        ListRootsResult,
+        ResourceTemplateReference,
+        Root,
+        TextContent,
+    )
 except ImportError:
     Client = None
 
@@ -55,6 +65,9 @@ class OfficialClient(ServerCase):
     async def log(self, params):
         self.notes.append(params.data)
 
+    async def receive(self, message):
+        self.notes.append(message)
+
     def with_client(self, use):
         """Call ``use`` with a client for each way to connect and each protocol."""
 
@@ -78,6 +91,7 @@ class OfficialClient(ServerCase):
                                     sampling_callback=self.sample,
                                     list_roots_callback=self.list_roots,
                                     logging_callback=self.log,
+                                    message_handler=self.receive,
                                 ) as client:
                                     await use(client)
 
@@ -136,6 +150,50 @@ class OfficialClient(ServerCase):
             result = await client.call_tool("test_input_required_result_multiple_inputs", {})
             self.assertFalse(result.is_error, result)
             self.assertEqual(self.asked[:3], ["Who?", "Capital?", "roots"])
+
+        self.with_client(use)
+
+    def test_resources(self):
+        async def use(client):
+            listed = {item.uri: item for item in (await client.list_resources()).resources}
+            self.assertEqual(listed["test://static-binary"].mime_type, "image/png")
+            [template] = (await client.list_resource_templates()).resource_templates
+            self.assertEqual(template.uri_template, "test://template/{id}/data")
+            [text] = (await client.read_resource("test://static-text")).contents
+            self.assertEqual(text.text, "This is the content of the static text resource.")
+            [image] = (await client.read_resource("test://static-binary")).contents
+            self.assertTrue(b64decode(image.blob).startswith(b"\x89PNG"))
+            [data] = (await client.read_resource("test://template/a%20b/data")).contents
+            self.assertEqual(data.mime_type, "application/json")
+            self.assertEqual(json.loads(data.text)["id"], "a b")
+            with self.assertRaises(MCPError) as caught:
+                await client.read_resource("test://none")
+            self.assertEqual(caught.exception.error.data, {"uri": "test://none"})
+            ref = ResourceTemplateReference(type="ref/resource", uri=template.uri_template)
+            found = await client.complete(ref, {"name": "id", "value": "1"})
+            self.assertEqual(found.completion.values, [])
+
+        self.with_client(use)
+
+    def test_changed_resources(self):
+        uri = "test://watched-resource"
+
+        async def use(client):
+            if client.protocol_version >= "2026":
+                async with client.listen(resource_subscriptions=[uri]) as changes:
+                    await client.call_tool("test_update_resource", {})
+                    async for change in changes:
+                        self.assertEqual(change.uri, uri)
+                        break
+                return
+            self.notes.clear()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                await client.subscribe_resource(uri)
+            await client.call_tool("test_update_resource", {})
+            while not self.notes:
+                await anyio.sleep(0.01)
+            self.assertEqual(self.notes[0].params.uri, uri)
 
         self.with_client(use)
 

@@ -25,7 +25,7 @@ from hallway.kit.failure import duration, explain, trace
 from hallway.kit.hints import Field, HintError
 from hallway.registry import definitions
 from hallway.registry.schema import Schema
-from hallway.tools.tool import FunctionTool, Tool, _snake_case, tool
+from hallway.tools.tool import FunctionTool, Tool, tool
 
 from .support import ServerCase
 
@@ -705,7 +705,7 @@ class Tools(unittest.TestCase):
             ("ReadURL", "read_url"),
             ("Mp3Player", "mp3_player"),
         ):
-            self.assertEqual(_snake_case(name), expected)
+            self.assertEqual(item.snake_case(name), expected)
 
     def test_unknown_options(self):
         for option in ("readonly", "run", "_analysis", "key"):

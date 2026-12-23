@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from ..errors import ToolError
-from ..kit.item import Item, mark
+from ..kit.item import Item, finish, mark, snake_case
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
     from typing import Any, TypeVar, overload
 
     from ..kit.context import Context
@@ -65,7 +65,7 @@ class Tool(Item):
     def __init__(self) -> None:
         if not hasattr(self, "run"):
             raise TypeError(f"{type(self).__name__} needs a method named run")
-        self.name = self.name or _snake_case(type(self).__name__)
+        self.name = self.name or snake_case(type(self).__name__)
         self._analysis: tuple[Parameters, dict[str, Any] | None] | None = None
 
     @property
@@ -130,9 +130,7 @@ class Tool(Item):
             raise ToolError(f"An argument cannot be used: {exc}") from exc
         if parameters.context is not None:
             arguments[parameters.context] = context
-        value = self.run(**arguments)
-        if hasattr(value, "__await__"):
-            value = _wait_for(value)
+        value = finish(self.run(**arguments))
         return to_result(value, structured=output is not None)
 
 
@@ -197,25 +195,3 @@ else:
             return function
 
         return decorate if function is None else decorate(function)
-
-
-def _snake_case(name: str) -> str:
-    letters = []
-    for index, letter in enumerate(name):
-        # "HTTPStatus" becomes "http_status", not "h_t_t_p_status".
-        starts_word = letter.isupper() and index > 0
-        inside = starts_word and name[index - 1].isupper()
-        if starts_word and (not inside or name[index + 1 : index + 2].islower()):
-            letters.append("_")
-        letters.append(letter.lower())
-    return "".join(letters)
-
-
-def _wait_for(value: Awaitable[Any]) -> Any:
-    """Run an ``async`` tool to its end."""
-    import asyncio
-
-    async def wait() -> Any:
-        return await value
-
-    return asyncio.run(wait())

@@ -20,6 +20,7 @@ from ..errors import (
     HallwayError,
     InputRequired,
     NoAnswer,
+    NotFound,
     RequestCancelled,
     RpcError,
     ToolError,
@@ -214,6 +215,8 @@ class Process:
                 elif "log" in event:
                     level, data = event["log"]
                     request.log(level, data, self.label)
+                elif "updated" in event:
+                    request.server.hub.resource_updated(event["updated"])
                 elif "ask" in event:
                     asked = time.monotonic()
                     self._answer(event["ask"], request)
@@ -283,6 +286,8 @@ class Process:
         text = str(event.get("error", "It ended without a result."))
         if "missing" in event:
             raise CannotAsk(text, event["missing"])
+        if "absent" in event:
+            raise NotFound(text)
         raise ToolError(text)
 
     def _interrupt(self, call: object) -> None:

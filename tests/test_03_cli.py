@@ -165,7 +165,10 @@ class Commands(CommandCase):
         self.fail_with("add is switched off; use: hallway enable add", "call", "add", "a=1")
         self.assertEqual(self.succeed("enable", "add"), "add is available again.\n")
         self.assertEqual(self.succeed("call", "add", "a=1"), "2\n")
-        self.fail_with("there is no tool named nothing", "disable", "nothing")
+        # What only exists with certain options can be switched off as well.
+        self.assertIn("There is nothing with this name now", self.succeed("disable", "nothing"))
+        self.succeed("enable", "nothing")
+        self.fail_with("there is nothing named nothing", "enable", "nothing")
         self.write("bad.py", "def")
         output, _ = self.fail_with("bad.py cannot be loaded: SyntaxError", "tools")
         self.assertIn("add", output)
@@ -314,9 +317,10 @@ class Templates(CommandCase):
                 self.assertIn(path, output)
                 with open(path, encoding="utf-8") as file:
                     self.assertNotIn("my_tool", file.read())
-                self.assertIn(f"Try it:    hallway call {name}", output)
+                self.assertRegex(output, f"Try it:    hallway call (add_to_)?{name}")
                 checked = self.succeed("check", name)
-                self.assertIn(f"  {name}", checked)
+                shown = "pocket-resource://{day}" if template == "resource" else name
+                self.assertIn(f"  {shown}", checked)
                 self.assertNotIn("* It has", checked)
         done = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", os.path.join(self.plugins, "tests")],

@@ -16,9 +16,10 @@ from hallway.protocol.versions import LEGACY_VERSIONS, MODERN_VERSIONS
 from hallway.registry.registry import Entry, Registry
 from hallway.server.cancel import CancelToken
 from hallway.testing import FakeContext, run
+from hallway.throttle import ClientThrottle
 from hallway.tools.advice import advice, tokens
 from hallway.tools.builtin import calculate, now
-from hallway.tools.feature import Tools, _Rate
+from hallway.tools.feature import Tools
 from hallway.tools.repair import repair
 from hallway.transport.http import HttpTransport
 
@@ -446,23 +447,20 @@ class Endings(ToolsCase):
         self.assertFails(results[-1], "Too many tool calls", "Wait 1 seconds")
 
     def test_rate(self):
-        rate = _Rate(60)
-        for _ in range(15):
-            rate.check("a")
-        with self.assertRaises(ToolError):
-            rate.check("a")
-        rate.check("b")  # another client has its own budget
+        rate = ClientThrottle(60)
+        self.assertEqual([rate.wait("a") for _ in range(15)], [0] * 15)
+        self.assertGreater(rate.wait("a"), 0.5)
+        self.assertEqual(rate.wait("b"), 0)  # another client has its own budget
         rate._clients["a"]._at -= 2
-        rate.check("a")  # two seconds later
+        self.assertEqual(rate.wait("a"), 0)  # two seconds later
         for number in range(200):
-            rate.check(f"client {number}")
+            rate.wait(f"client {number}")
         for throttle in rate._clients.values():
             throttle._at -= 100
-        rate.check("new")
+        rate.wait("new")
         self.assertEqual(len(rate._clients), 1)
-        free = _Rate(0)
-        for _ in range(500):
-            free.check("a")
+        free = ClientThrottle(0)
+        self.assertEqual([free.wait("a") for _ in range(500)], [0] * 500)
 
 
 class Changes(ToolsCase):

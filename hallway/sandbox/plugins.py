@@ -6,7 +6,7 @@ import os
 
 from .. import log
 from ..errors import Unavailable
-from ..kit.inline import abilities, client_name
+from ..kit.inline import SHORT_SECONDS, abilities, client_name
 from ..registry.definitions import KINDS
 from ..registry.folder import Folder
 from ..registry.registry import Entry
@@ -123,12 +123,24 @@ class PluginTarget:
             entry.extra.get("timeout", sandbox.limits.call_seconds) or None
         )
 
-    def serve(self, params: dict[str, Any], request: RequestContext) -> dict[str, Any]:
+    @property
+    def data_dir(self) -> str:
+        """The folder that belongs to the plugin."""
+        return self.plugin.data_dir
+
+    def serve(
+        self, params: dict[str, Any], request: RequestContext, action: str = "handle"
+    ) -> dict[str, Any]:
+        """Let the plugin do its work, or another ``action`` of an :class:`Item`."""
+        seconds = self._seconds
+        if seconds is not None and action != "handle":
+            seconds = min(seconds, SHORT_SECONDS)
         message = {
+            "action": action,
             "kind": self._kind,
             "key": self._key,
             "params": params,
-            "seconds": self._seconds,
+            "seconds": seconds,
             "abilities": sorted(abilities(request)),
             "client": client_name(request),
         }

@@ -136,6 +136,16 @@ def is_uri(text: str) -> bool:
 
 
 #: Format name: checker, and an example for error messages.
+def is_uri_template(text: str) -> bool:
+    from ..protocol.uri_template import Template, TemplateError
+
+    try:
+        Template(text)
+    except TemplateError:
+        return False
+    return True
+
+
 FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     "date": (is_date, "2026-12-31"),
     "time": (is_time, "18:30:00Z"),
@@ -147,6 +157,7 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     "ipv6": (is_ipv6, "2001:db8::1"),
     "uri": (is_uri, "https://example.org/page"),
     "uri-reference": (is_uri_reference, "/page?x=1"),
+    "uri-template": (is_uri_template, "/page{?x}"),
     "uuid": (
         lambda text: _UUID.fullmatch(text) is not None,
         "123e4567-e89b-12d3-a456-426614174000",

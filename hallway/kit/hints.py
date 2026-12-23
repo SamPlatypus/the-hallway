@@ -165,6 +165,35 @@ def result_schema(function: Callable[..., Any]) -> dict[str, Any] | None:
     return schema
 
 
+def media_type(function: Callable[..., Any]) -> str | None:
+    """The MIME type of what a function returns, as far as its hint tells."""
+    hint = _hints_of(_unwrap(function)).get("return")
+    if type(hint).__name__ == "UnionType" or typing.get_origin(hint) is typing.Union:
+        members = [member for member in typing.get_args(hint) if member is not type(None)]
+        hint = members[0] if len(members) == 1 else None
+    if hint is str:
+        return "text/plain"
+    if hint is bytes or result_schema(function) is None:
+        return None
+    return "application/json"
+
+
+def names_of(function: Callable[..., Any]) -> tuple[list[str], set[str]]:
+    """The names of a function's parameters, and those that need a value."""
+    plain = _unwrap(function)
+    code = getattr(plain, "__code__", None)
+    if code is None:
+        raise HintError(f"{function!r} is not written in Python; its parameters are unknown")
+    positional = list(code.co_varnames[: code.co_argcount])
+    others = list(code.co_varnames[code.co_argcount : code.co_argcount + code.co_kwonlyargcount])
+    optional = {*positional[len(positional) - len(plain.__defaults__ or ()) :]}
+    optional.update(plain.__kwdefaults__ or ())
+    if getattr(function, "__self__", None) is not None:
+        positional.pop(0)
+    names = positional + others
+    return names, {name for name in names if name not in optional}
+
+
 def shape_of(hint: Any) -> Shape:
     """The schema for one hint, a :class:`Field` or a ready-made schema."""
     if isinstance(hint, Field):

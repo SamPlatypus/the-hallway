@@ -18,7 +18,7 @@ The framework is built in seven stages. Each has its own document.
 | 1. [Foundation](docs/01-foundation.md) | JSON-RPC, stdio, Unix socket and HTTP transports, life cycle, client | done |
 | 2. [Registry](docs/02-registry.md) | SQLite registry, discovery, versioned schemas | done |
 | 3. [Tool system](docs/03-tools.md) | Tools, sandbox, hot reload, templates, the `hallway` command | done |
-| 4. Resource system | Files, databases, URI templates | |
+| 4. [Resource system](docs/04-resources.md) | Files, databases, web services and the phone as data, URI templates | done |
 | 5. Prompt system | Templates, context injection, chaining | |
 | 6. Mobile adaptation | Paths, battery and memory, background service | |
 | 7. Integration layer | Embedding, events, connectors, llama.cpp chat | |
@@ -36,6 +36,15 @@ python -m hallway serve
 The first command writes `~/.hallway/plugins/word_count.py`, an ordinary Python function.
 The last one serves it to an MCP client; [Tool system](docs/03-tools.md) shows how to
 connect llama.cpp.
+
+A model can also use what is on the phone. Nothing is shared unless you say so:
+
+```
+python -m hallway serve --read ~/storage/shared/Documents --database ~/budget.db --phone
+```
+
+[Resource system](docs/04-resources.md) describes what a model can do with it, and how to
+offer data of your own.
 
 ## Tests
 
