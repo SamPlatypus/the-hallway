@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+
+# Runtime data, if the server is started from the repository
+*.sock
+*.db
+*.db-wal
+*.db-shm
+hallway-data/

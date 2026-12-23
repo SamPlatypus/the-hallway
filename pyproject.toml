@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hallway"
+description = "A local-first MCP server framework for phones. Standard library only."
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version"]
+dependencies = []
+classifiers = [
+    "Operating System :: Android",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "hallway.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["hallway*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "C4", "PIE", "RET", "PT"]
+ignore = [
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", # size limits
+    "PLC0207", # str.split without a limit is fine for short strings
+    "PLC0415", # imports inside functions keep start-up fast
+    "PLW0603", # the logger has module state
+    "SIM105",  # contextlib is slower to import than try/except/pass is to read
+    "SIM115",
+    "PT009", "PT027", # the tests use unittest so that they run on a phone
+    "RUF001", "RUF002", "RUF003",
+]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false
+combine-as-imports = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["PLW1510", "RUF012", "E501", "PLR0904", "B023"]
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["hallway"]
+strict = true
+warn_unreachable = true
