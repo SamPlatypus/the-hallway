@@ -53,6 +53,9 @@ class Tool(Item):
     open_world: bool | None = None
     #: Seconds until the call is ended. The server has a default.
     timeout: float | None = None
+    #: Refuse to run if the battery has less than this percentage and is not
+    #: being charged.
+    min_battery: float | None = None
     #: JSON Schemas. Without them, they follow from the type hints.
     input_schema: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
@@ -98,7 +101,8 @@ class Tool(Item):
         return {key: value for key, value in fields.items() if value is not None}
 
     def extra(self) -> dict[str, Any]:
-        return {} if self.timeout is None else {"timeout": self.timeout}
+        facts = {"timeout": self.timeout, "min_battery": self.min_battery}
+        return {name: value for name, value in facts.items() if value is not None}
 
     def _documentation(self) -> tuple[str, dict[str, str]]:
         from ..kit.docstring import parse
@@ -169,6 +173,7 @@ if TYPE_CHECKING:
         idempotent: bool | None = None,
         open_world: bool | None = None,
         timeout: float | None = None,
+        min_battery: float | None = None,
         input_schema: dict[str, Any] | None = None,
         output_schema: dict[str, Any] | None = None,
         icons: list[dict[str, Any]] | None = None,

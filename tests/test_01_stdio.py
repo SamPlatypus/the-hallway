@@ -60,7 +60,13 @@ def stubborn(ctx, params):
 server.method("x/noisy", noisy)
 server.method("x/slow", slow)
 server.method("x/stubborn", stubborn)
-sys.exit(server.run(reload_on_hangup="reload" in sys.argv))
+
+def hear(name):
+    print("heard", name, file=sys.stderr, flush=True)
+    return name == "SIGHUP"
+
+options = {"on_signal": hear} if "hear" in sys.argv else {}
+sys.exit(server.run(reload_on_hangup="reload" in sys.argv, **options))
 """
 
 
@@ -168,6 +174,17 @@ sys.exit(server.run())
         process.send_signal(signal.SIGHUP)
         self.assertIn(b"restarting", process.stderr.readline() + process.stderr.readline())
         self.assertEqual(self.ask(process, legacy(2, "x/slow", {"seconds": 0}))["id"], 2)
+
+    def test_the_program_can_handle_signals(self):
+        process = self.spawn("hear")
+        self.ask(process, initialize())
+        self.assertIn(b"stray output", process.stderr.readline())
+        process.send_signal(signal.SIGHUP)
+        self.assertEqual(process.stderr.readline(), b"heard SIGHUP\n")
+        self.assertEqual(self.ask(process, legacy(2, "x/slow", {"seconds": 0}))["id"], 2)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.stderr.readline(), b"heard SIGTERM\n")
+        self.assertEqual(process.wait(10), 0)
 
     def test_client_that_stops_reading_output(self):
         process = self.spawn()

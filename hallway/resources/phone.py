@@ -52,6 +52,8 @@ PRIVATE: dict[str, tuple[str, Callable[[], Any], float]] = {
 class SharedPhone:
     """What clients may know about the phone. ``private`` are keys of ``PRIVATE``."""
 
+    name = "phone"
+
     def __init__(self, private: Iterable[str] = ()) -> None:
         self.private = list(private)
         unknown = [name for name in self.private if name not in PRIVATE]
@@ -112,7 +114,7 @@ def phone_status() -> str:
     if memory:
         available, total = memory.get("available", 0), memory.get("total", 0)
         lines.append(f"Memory: {size_text(available)} of {size_text(total)} available")
-    names = {"own": "Storage", "shared": "Shared storage"}
+    names = {"own": "Storage", "shared": "Shared storage", "card": "Memory card"}
     seen = set()
     for name, sizes in facts.storage().items():
         text = f"{size_text(sizes['free'])} of {size_text(sizes['total'])} free"

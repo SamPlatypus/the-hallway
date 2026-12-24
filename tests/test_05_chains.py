@@ -32,6 +32,14 @@ class FakeModel:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def do_GET(self):
+                status, page = outer.pages.get(self.path, (404, {}))
+                data = page if isinstance(page, bytes) else json.dumps(page).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((self.path, dict(self.headers), body))
@@ -42,6 +50,8 @@ class FakeModel:
 
         #: What it was asked: path, headers and body.
         self.requests = []
+        #: What else it offers: by path, a status and what it answers.
+        self.pages = {}
         #: What it says, one after the other. The last one is repeated.
         self.answers = ["Hello"]
         #: Set to let it wait after the first piece.

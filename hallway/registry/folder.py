@@ -17,6 +17,7 @@ import time
 from binascii import crc32
 
 from .. import __version__
+from ..device.paths import expand_path
 from ..errors import HallwayError, Unavailable
 
 TYPE_CHECKING = False
@@ -48,7 +49,7 @@ class Folder:
     """
 
     def __init__(self, path: str, load: Loader, *, suffix: str = ".py", priority: int = 10) -> None:
-        self.path = os.path.abspath(os.path.expanduser(path))
+        self.path = os.path.abspath(expand_path(path))
         self.load = load
         self.suffix = suffix
         self.priority = priority

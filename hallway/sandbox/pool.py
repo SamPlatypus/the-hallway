@@ -13,6 +13,7 @@ import threading
 import time
 
 from .. import log
+from ..device import facts
 from ..errors import ToolError, Unavailable
 from .process import GRACE_SECONDS, CannotStart, Failed, Process, environment
 
@@ -23,12 +24,18 @@ if TYPE_CHECKING:
     from ..server.cancel import CancelToken
     from ..server.context import RequestContext
     from ..server.core import Server
+    from ..transport.reactor import Timer
     from .inprocess import InProcess
     from .needs import Needs
 
     Runner = Process | InProcess
 
 _log = log.get("sandbox")
+
+#: What a process needs at the least.
+_LEAST_MB = 32
+#: How long a process stays without work while memory is short.
+_FRUGAL_SECONDS = 5.0
 
 
 class SandboxLimits:
@@ -105,6 +112,9 @@ class Sandbox:
     def __init__(self, limits: SandboxLimits | None = None, *, isolate: bool = True) -> None:
         self.limits = limits or SandboxLimits()
         self.isolate = isolate
+        #: The cores of the processor on which new processes run, if not on all.
+        self.cores: tuple[int, ...] = ()
+        self._is_frugal = False
         self._server: Server | None = None
         self._cond = threading.Condition()
         self._runners: list[Runner] = []
@@ -114,7 +124,7 @@ class Sandbox:
         self._stopped = False
         self._timer_lock = threading.Lock()
         self._uses_reactor = False
-        self._timer_is_set = False
+        self._timer: Timer | None = None
 
     # -- life cycle ------------------------------------------------------
 
@@ -150,6 +160,24 @@ class Sandbox:
                 }
                 for runner in self._runners
             ]
+
+    def set_frugal(self, frugal: bool) -> None:
+        """Get by with a single process that does not wait long for work."""
+        self._is_frugal = frugal
+        server = self._server
+        if frugal and server is not None:
+            server.pool.submit(self.trim)
+            server.reactor.call(self._schedule)  # the timer is set for later
+
+    @property
+    def max_processes(self) -> int:
+        """How many there may be now."""
+        return 1 if self._is_frugal else self.limits.max_processes
+
+    def _patience(self) -> float:
+        """How long a process may stay without work."""
+        seconds = self.limits.idle_seconds
+        return min(_FRUGAL_SECONDS, seconds) if self._is_frugal else seconds
 
     def trim(self, keep: int = 0) -> int:
         """End idle processes, for example because memory is short."""
@@ -221,7 +249,7 @@ class Sandbox:
                         if found is not None:
                             self._busy[found] = request.cancel
                             return found, {}
-                    if len(self._runners) + self._starting < self.limits.max_processes:
+                    if len(self._runners) + self._starting < self.max_processes:
                         break
                     idle = self._idle()
                     if idle:
@@ -270,6 +298,7 @@ class Sandbox:
         describe = request is None
         if not describe:
             plugin.check()
+        self._make_room(plugin.needs)
         os.makedirs(plugin.data_dir, mode=0o700, exist_ok=True)
         limits = self.limits
         needs = plugin.needs
@@ -284,6 +313,7 @@ class Sandbox:
             "memory_mb": needs.memory_mb or limits.memory_mb,
             "max_result": max_result,
             "max_file": limits.max_file_mb << 20,
+            "cores": self.cores,
         }
         variables = environment(needs.env, network=bool(needs.network), directory=plugin.data_dir)
         started = time.monotonic()
@@ -315,6 +345,22 @@ class Sandbox:
         self._look_after()
         return runner, ready
 
+    def _make_room(self, needs: Needs) -> None:
+        """Do without a plugin rather than have Android end the language model.
+
+        What a plugin asks for is only the most that it may take. So half of it
+        has to do.
+        """
+        if not self.isolate:
+            return
+        wanted = max(_LEAST_MB, (needs.memory_mb or 0) // 2) << 20
+        available = facts.memory().get("available", wanted)
+        if available < wanted and self.trim():
+            available = facts.memory().get("available", wanted)
+        if available < wanted:
+            most = f"may need {needs.memory_mb} MB of memory" if needs.memory_mb else "needs memory"
+            raise Unavailable(f"it {most}, and only {available >> 20} MB are left on the phone")
+
     def _new_runner(self, label: str, max_result: int) -> Runner:
         if self.isolate:
             return Process(label, max_message=max_result + 1024)
@@ -327,7 +373,7 @@ class Sandbox:
         with self._cond:
             self._busy.pop(runner, None)
             unwanted = [runner] if runner.spent or self._stopped else []
-            if not unwanted and len(self._runners) > self.limits.max_processes:
+            if not unwanted and len(self._runners) > self.max_processes:
                 unwanted = self._idle()[:1]  # there was one more for a moment
             self._forget(unwanted)
             self._cond.notify_all()
@@ -364,7 +410,6 @@ class Sandbox:
             wanted = bool(self._runners)
             if wanted and not self._uses_reactor:
                 self._uses_reactor = True
-                self._timer_is_set = False
                 server.reactor.acquire()
                 server.reactor.call(self._schedule)
             elif not wanted and self._uses_reactor:
@@ -374,18 +419,20 @@ class Sandbox:
     def _schedule(self) -> None:
         """Come back when the next process may end. On the I/O thread."""
         server = self._server
-        if server is None or self._timer_is_set or not self._uses_reactor:
+        timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()
+        if server is None or not self._uses_reactor:
             return
-        self._timer_is_set = True
-        patience = self.limits.idle_seconds
+        patience = self._patience()
         with self._cond:
             idle = self._idle()
         pause = idle[0].idle_since + patience - time.monotonic() if idle else patience
         # What is overdue has a reason to stay, so there is no hurry.
-        server.reactor.later(pause if pause > 0 else patience, self._tidy)
+        self._timer = server.reactor.later(pause if pause > 0 else patience, self._tidy)
 
     def _tidy(self) -> None:
-        self._timer_is_set = False
+        self._timer = None
         server = self._server
         # Ending a process may take a moment, and all sockets would have to wait.
         if server is None or not server.pool.submit(self._end_idle):
@@ -393,12 +440,9 @@ class Sandbox:
 
     def _end_idle(self) -> None:
         now = time.monotonic()
+        patience = self._patience()
         with self._cond:
-            overdue = [
-                runner
-                for runner in self._idle()
-                if now - runner.idle_since >= self.limits.idle_seconds
-            ]
+            overdue = [r for r in self._idle() if now - r.idle_since >= patience]
         # Looks into the registry, which has a lock of its own.
         unwanted = [runner for runner in overdue if not runner.plugin.is_last_good()]
         with self._cond:

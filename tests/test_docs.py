@@ -1,15 +1,24 @@
 """The examples in the documentation must work, or at least be valid Python."""
 
+import json
 import os
 import re
 import subprocess
 import tempfile
 import unittest
 
+from hallway.config import Config, keys
+
 from .support import ROOT, python_command
 
 #: Documents whose examples can be run one after the other in one program.
-RUNNABLE = ("02-registry.md", "03-tools.md", "04-resources.md", "05-prompts.md")
+RUNNABLE = (
+    "02-registry.md",
+    "03-tools.md",
+    "04-resources.md",
+    "05-prompts.md",
+    "06-mobile.md",
+)
 
 
 class Examples(unittest.TestCase):
@@ -20,7 +29,8 @@ class Examples(unittest.TestCase):
             with self.subTest(file=name), tempfile.TemporaryDirectory() as home:
                 done = subprocess.run(
                     python_command("\n".join(blocks)),
-                    env={**os.environ, "HOME": home},
+                    # On a phone, documents: must not be the real folder.
+                    env={**os.environ, "HOME": home, "EXTERNAL_STORAGE": home},
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -41,6 +51,16 @@ class Examples(unittest.TestCase):
                     compile("\n" * line + match[1], path, "exec")
                 count += 1
         self.assertGreater(count, 0)
+
+    def test_settings(self):
+        """All of them are explained, and the example has no mistake."""
+        with open(os.path.join(ROOT, "docs", "06-mobile.md"), encoding="utf-8") as file:
+            text = file.read()
+        for key in keys():
+            self.assertIn(f"`{key}`", text)
+        blocks = re.findall(r"^```json\n(.*?)^```", text, re.DOTALL | re.MULTILINE)
+        [example] = [json.loads(block) for block in blocks if "folders" in block]
+        self.assertEqual(Config(example).unknown, [])
 
     def test_links_lead_somewhere(self):
         docs = os.path.join(ROOT, "docs")

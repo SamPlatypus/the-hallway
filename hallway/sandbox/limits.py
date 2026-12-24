@@ -8,11 +8,12 @@ import os
 MAX_OPEN_FILES = 1024
 
 
-def apply(*, memory: int | None, file_size: int) -> bool:
+def apply(*, memory: int | None, file_size: int, cores: tuple[int, ...] = ()) -> bool:
     """Limit this process and everything it starts.
 
-    Returns whether the kernel enforces the memory limit. If not, the server
-    has to watch the process.
+    ``cores`` are the only ones that it may use, unless there are none. Returns
+    whether the kernel enforces the memory limit. If not, the server has to watch
+    the process.
     """
     import resource
 
@@ -20,6 +21,11 @@ def apply(*, memory: int | None, file_size: int) -> bool:
     _limit(resource.RLIMIT_NOFILE, MAX_OPEN_FILES)
     _limit(resource.RLIMIT_FSIZE, file_size)
     _step_back()
+    if cores:
+        try:
+            os.sched_setaffinity(0, cores)
+        except (OSError, AttributeError):
+            pass  # Android has given this app other ones
     if memory is None:
         return False
     # RLIMIT_AS would be the obvious choice, but Android's memory allocator and
@@ -71,10 +77,10 @@ def _is_limited(memory: int) -> bool:
     return False
 
 
-def resident_kb() -> int:
-    """How much memory this process uses right now, or 0 if unknown."""
+def resident_kb(pid: int | None = None) -> int:
+    """How much memory a process uses right now, or 0 if unknown. Usually this one."""
     try:
-        with open("/proc/self/statm", "rb") as file:
+        with open(f"/proc/{pid or 'self'}/statm", "rb") as file:
             pages = int(file.read().split()[1])
         return pages * os.sysconf("SC_PAGE_SIZE") // 1024
     except (OSError, ValueError, IndexError):

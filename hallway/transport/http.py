@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 _log = log.get("http")
 
-DEFAULT_PORT = 8642
+DEFAULT_PORT = 8765
 JSON = "application/json"
 SSE = "text/event-stream"
 

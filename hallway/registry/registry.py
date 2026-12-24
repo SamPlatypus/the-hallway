@@ -21,13 +21,23 @@ from .store import Store
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-    from typing import Any
+    from typing import Any, Protocol, TypeVar
 
     from ..server.core import Server
-    from .folder import Folder
     from .schema import Schema
     from .store import Record
     from .watch import Watcher
+
+    class Place(Protocol):
+        """Where definitions come from, such as a :class:`Folder`."""
+
+        def start(self, registry: Registry) -> None: ...
+        def stop(self) -> None: ...
+        def forget(self) -> None: ...
+        def check(self, registry: Registry, *, force: bool = False) -> None: ...
+        def directories(self) -> list[str]: ...
+
+    AnyPlace = TypeVar("AnyPlace", bound=Place)
 
 _log = log.get("registry")
 
@@ -144,7 +154,7 @@ class Registry:
         self._catalog: dict[str, dict[str, Entry]] = {kind: {} for kind in KINDS}
         self._hidden: list[Entry] = []
         self._observers: list[Callable[[set[str]], object]] = []
-        self._folders: list[Folder] = []
+        self._folders: list[Any] = []
         self._is_open = False
         self._server: Server | None = None
         self._instance = os.urandom(8).hex()
@@ -310,13 +320,13 @@ class Registry:
 
     # -- discovery -------------------------------------------------------
 
-    def add_folder(self, folder: Folder) -> Folder:
+    def add_folder(self, folder: AnyPlace) -> AnyPlace:
         """Publish what the files in a directory define, and keep up with changes."""
         self._folders.append(folder)
         return folder
 
     @property
-    def folders(self) -> tuple[Folder, ...]:
+    def folders(self) -> tuple[Any, ...]:
         return tuple(self._folders)
 
     def refresh(self, *, force: bool = False) -> None:

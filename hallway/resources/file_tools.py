@@ -13,13 +13,14 @@ import threading
 import time
 from typing import Literal
 
+from ..device.paths import expand_path, is_from_app, is_place
 from ..errors import ConfigError, NotFound, ToolError
 from ..kit import mime
 from ..kit.content import Image
 from ..kit.context import Context
 from ..kit.reply import Reply
 from ..kit.text import fit, fold
-from ..protocol.uri import from_path, to_path
+from ..protocol.uri import from_path
 from . import files
 from .files import SharedFolder, explain, readable, size_text
 
@@ -55,7 +56,7 @@ class Files:
             raise ConfigError(
                 f"two shared folders are called {folder.name}; give one of them another name"
             )
-        self.folders.append(folder)
+        self.folders = [*self.folders, folder]
 
     # -- paths -----------------------------------------------------------
 
@@ -65,16 +66,15 @@ class Files:
         Nothing has to exist there.
         """
         text = text.strip().strip("\"'`") or "."
-        path = to_path(text)
-        if path is None and text.startswith(("/", "~")):
-            path = os.path.expanduser(text)
-        if path is not None:
-            full = os.path.realpath(path)
+        if text.startswith(("/", "~", "file:")) or is_place(text) or is_from_app(text):
+            path = expand_path(text)
             # One shared folder may lie in another.
             for folder in sorted(self.folders, key=lambda folder: -len(folder.path)):
-                if folder.contains(full):
-                    return folder, folder.relative(full)
-        text = os.path.normpath(path or text).lstrip("/") or "."
+                inside = folder.find(path)
+                if inside is not None:
+                    return folder, inside
+            text = text.replace(":", "/", 1) if is_place(text) else path
+        text = os.path.normpath(text).lstrip("/") or "."
         name, _, rest = text.partition("/")
         for folder in self.folders:
             if folder.name.lower() == name.lower():

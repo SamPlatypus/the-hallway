@@ -8,16 +8,18 @@ import sys
 import time
 
 from .. import log
-from ..app import Hallway, Home
+from ..device.paths import shorten
 from ..errors import HallwayError, RpcError
+from ..home import Home
 from . import sharing
-from .terminal import answer_form, answer_sample, answer_url, local_model, report, styled
+from .terminal import answer_form, answer_sample, answer_url, report, styled
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import argparse
     from typing import Any
 
+    from ..app import Hallway
     from ..registry.registry import Entry
 
 
@@ -28,25 +30,16 @@ def open_app(options: argparse.Namespace, *, reports_failures: bool = False) -> 
     """
     if not options.log:
         log.configure("info", _report_others if reports_failures else report)
-    app = Hallway(
-        home=options.home or "", builtin=True, model=local_model(options), calls_per_minute=0
-    )
+    # There is nothing to save during a single command.
+    app = sharing.build(options, calls_per_minute=0, governor=False)
     assert app.home is not None
     app.home.create()
-    if hasattr(options, "read"):
-        sharing.apply(app, options)
     return app
 
 
 def _report_others(level: str, component: str, message: str) -> None:
     if not message.startswith("cannot load "):
         report(level, component, message)
-
-
-def shown(path: str) -> str:
-    """A path the way a person writes it."""
-    home = os.path.join(os.path.expanduser("~"), "")
-    return "~/" + path[len(home) :] if path.startswith(home) else path
 
 
 # -- new -----------------------------------------------------------------
@@ -65,14 +58,14 @@ def new(options: argparse.Namespace) -> int:
     folder = home.prompts if scaffold.is_prompt(options.template) else home.plugins
     paths = scaffold.create(folder, options.name, options.template, test=options.test)
     for path in paths:
-        print(f"Created {styled(shown(path), 'bold')}")
+        print(f"Created {styled(shorten(path), 'bold')}")
     name = os.path.splitext(os.path.basename(paths[0]))[0]
     print(f"\nCheck it:  hallway check {name}")
     example = scaffold.example(paths[0])
     if example:
         print(f"Try it:    {example}")
     if options.test:
-        print(f"Test it:   python -m unittest discover {shown(os.path.dirname(paths[1]))}")
+        print(f"Test it:   python -m unittest discover {shorten(os.path.dirname(paths[1]))}")
     return 0
 
 

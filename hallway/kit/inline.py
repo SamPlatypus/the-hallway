@@ -20,7 +20,7 @@ from .item import items_of
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from typing import Any, TypeVar
 
     from ..registry.registry import Registry
@@ -139,7 +139,10 @@ def run_with_limit(
             done.set()
 
     thread = threading.Thread(target=body, name="hallway-call", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError:  # the system is out of threads
+        return work()  # without a limit, which is better than not at all
     remove = None if cancel is None else cancel.on_cancel(done.set)
     try:
         while not done.is_set():
@@ -241,10 +244,13 @@ class Shelf:
                 raise
         return items
 
-    def remove(self, kind: str, key: str) -> bool:
+    def remove(self, keys: Iterable[tuple[str, str]]) -> int:
+        """Withdraw items by kind and key, all of them at once. Returns how many there were."""
         with self._lock:
-            found = self._items.pop((kind, key), None) is not None
-            self._targets.pop((kind, key), None)
+            found = 0
+            for key in keys:
+                found += self._items.pop(key, None) is not None
+                self._targets.pop(key, None)
             if found and self._is_published:
                 self.publish()
             return found

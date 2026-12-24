@@ -138,6 +138,8 @@ class Prompts(CommandCase):
         self.assertEqual(json.loads(output)["content"]["text"], "Hello Ada!")
         self.assertEqual(fake.asked(), ["Greet Ada in a friendly way."] * 2)
         self.assertEqual(fake.requests[0][1]["Authorization"], "Bearer secret")
+        self.succeed("config", "model", fake.url)
+        self.assertEqual(self.succeed("prompt", "greet", "name=Ada", "--run"), "Hello Ada!\n")
         fake.finish = "length"
         code, _, errors = self.run_command(
             "prompt", "greet", "name=Ada", "--run", "--model", fake.url

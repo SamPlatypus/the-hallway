@@ -400,8 +400,10 @@ class SharedDatabases(DataCase):
             file.write("this is not a database at all")
         with self.assertRaisesRegex(ConfigError, "is not an SQLite database"):
             SharedDatabase(os.path.join(folder, "x.db"))
-        with self.assertRaisesRegex(ConfigError, "there is no database"):
+        with self.assertRaisesRegex(ConfigError, "y.db cannot be shared. It does not exist"):
             SharedDatabase(os.path.join(folder, "y.db"))
+        with self.assertRaisesRegex(ConfigError, "It is not a file"):
+            SharedDatabase(folder)
         self.assertEqual(SharedDatabase(self.path).name, "my shop")
         self.assertEqual(clean(" `SELECT 1;` "), "`SELECT 1;`")
         text = "a\n---\n\nx y\n[2 bytes]"
@@ -600,7 +602,13 @@ class Phone(DataCase):
         with mock.patch.object(facts, "_POWER_SUPPLY", folder):
             self.assertEqual(
                 facts._battery_of_kernel(),
-                {"percent": 55, "charging": True, "status": "charging", "temperature": 30.5},
+                {
+                    "percent": 55,
+                    "charging": True,
+                    "status": "charging",
+                    "plugged": True,
+                    "temperature": 30.5,
+                },
             )
 
     def test_status(self):
@@ -722,8 +730,8 @@ class Commands(CommandCase):
         self.assertIn("milk", text)
 
     def test_mistakes(self):
-        self.fail_with("there is no folder", "resources", "--read", "/does/not/exist")
-        self.fail_with("write it as NAME=URL", "resources", "--api", "localhost")
+        self.fail_with("It does not exist", "resources", "--read", "/does/not/exist")
+        self.fail_with("Write it as NAME=URL", "resources", "--api", "localhost")
         self.fail_with("cannot share 'dreams'", "resources", "--phone", "clipboard,dreams")
 
     def test_switching_off(self):

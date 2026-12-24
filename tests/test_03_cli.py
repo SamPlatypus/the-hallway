@@ -12,10 +12,10 @@ import unittest
 from unittest import mock
 
 from hallway import __version__
-from hallway.app import Home
 from hallway.cli import main, terminal
 from hallway.client import Client
 from hallway.errors import TransportError
+from hallway.home import Home
 from hallway.kit import scaffold
 
 from .support import ROOT, ServerCase, python_command, wait_until

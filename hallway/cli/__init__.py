@@ -16,11 +16,17 @@ if TYPE_CHECKING:
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    parser = _parser()
-    options = parser.parse_args(_with_values(sys.argv[1:] if arguments is None else arguments))
-    if options.log:
-        log.configure(options.log)
+    given = list(sys.argv[1:] if arguments is None else arguments)
     try:
+        # Every client starts one of these, so it should be small. It does
+        # without the module that understands arguments.
+        if given == ["connect"] or (len(given) == 3 and given[:2] == ["connect", "--home"]):
+            from .background import connect_to
+
+            return connect_to(given[2] if len(given) == 3 else None)
+        options = _parser().parse_args(_with_values(given))
+        if options.log:
+            log.configure(options.log)
         code: int = options.run(options)
         sys.stdout.flush()
         return code
@@ -35,14 +41,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return 141
 
 
-def _with_values(arguments: Sequence[str]) -> list[str]:
+def _with_values(arguments: list[str]) -> list[str]:
     """Give some options a value only if what follows them can be one.
 
     ``hallway prompt --model plan`` is about the prompt ``plan`` and the usual
     address of the model, but argparse would take ``plan`` for the address.
     """
     found = list(arguments)
-    for index, (word, following) in enumerate(itertools.pairwise(found)):
+    for index, (word, following) in enumerate(itertools.pairwise(arguments)):
         if word == "--":
             break
         if word == "--model":
@@ -125,6 +131,37 @@ def _parser() -> argparse.ArgumentParser:
         "--no-builtin", action="store_true", help="do not offer the tools now and calculate"
     )
 
+    start = command("start", "background:start", "Run a server in the background.")
+    start.add_argument(
+        "--foreground", action="store_true", help="stay here, for a service manager such as runit"
+    )
+    command("stop", "background:stop", "Stop the server in the background.")
+    command("restart", "background:restart", "Start the server in the background again.")
+    status = command("status", "background:status", "Show how the server in the background is.")
+    status.add_argument("--json", action="store_true", help="show everything it says")
+    doctor = command("doctor", "doctor:doctor", "Look for what keeps the server from working well.")
+    doctor.add_argument("--json", action="store_true", help="show the findings as JSON")
+    logs = command("logs", "background:logs", "Show what the server in the background reports.")
+    logs.add_argument("--follow", "-f", action="store_true", help="wait for more")
+    logs.add_argument(
+        "--lines", "-n", metavar="N", type=int, default=30, help="how many (default: 30)"
+    )
+    command(
+        "connect",
+        "background:connect",
+        "Be the server for a program on stdio, by asking the one in the background.",
+    )
+    autostart = command(
+        "autostart", "background:autostart", "Start the server together with the phone."
+    )
+    autostart.add_argument("switch", nargs="?", choices=["on", "off"])
+    autostart.add_argument(
+        "--every",
+        metavar="MINUTES",
+        type=int,
+        help="also look that often whether Android has ended it (at least 15)",
+    )
+
     new = command("new", "develop:new", "Start a plugin or a prompt from a template.")
     new.add_argument("name", nargs="?", help="what it is called, such as read_note")
     new.add_argument("--template", "-t", default="basic", help="which one (without a name: a list)")
@@ -169,6 +206,34 @@ def _parser() -> argparse.ArgumentParser:
         "--run", dest="answered", action="store_true", help="let the language model answer it"
     )
     prompt.add_argument("--raw", action="store_true", help="show the whole result as JSON")
+
+    share = command(
+        "share", "settings:share", "Share a folder, a database or more, for good.", shares=True
+    )
+    share.add_argument(
+        "paths",
+        nargs="*",
+        metavar="[NAME=]PATH",
+        help="a folder that clients may read, a database, NAME=URL of a web service, or phone "
+        "(without any: a list)",
+    )
+    unshare = command("unshare", "settings:unshare", "Do not share something any more.")
+    unshare.add_argument("names", nargs="+", metavar="NAME")
+
+    config = command("config", "settings:config", "Show or change the settings.")
+    config.add_argument("key", nargs="?", metavar="NAME", help="such as limits.timeout")
+    config.add_argument("value", nargs="?", metavar="VALUE", help="what it should be")
+    config.add_argument("--unset", action="store_true", help="go back to the usual value")
+
+    secret = command(
+        "secret", "settings:secret", "Save a password for plugins and settings, by its name."
+    )
+    secret.add_argument("name", nargs="?", metavar="NAME", help="such as LAMP_TOKEN")
+    secret.add_argument("value", nargs="?", help=argparse.SUPPRESS)  # to explain why not
+    secret.add_argument("--unset", action="store_true", help="forget it")
+
+    token = command("token", "settings:token", "Show the password for HTTP clients.")
+    token.add_argument("--new", action="store_true", help="invent another one")
 
     enable = command("enable", "develop:enable", "Offer something again.")
     disable = command("disable", "develop:disable", "Hide something from clients.")

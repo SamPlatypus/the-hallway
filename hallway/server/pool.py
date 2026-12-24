@@ -86,13 +86,20 @@ class WorkerPool:
     # -- use -------------------------------------------------------------
 
     def submit(self, task: Task, *, heavy: bool = False) -> bool:
-        """Queue a task. Returns False if the pool is closed or the lane is full."""
+        """Queue a task.
+
+        Returns False if the pool is closed, if the lane is full, or if the
+        system has no thread left for it.
+        """
         with self._cond:
             queue = self._heavy if heavy else self._light
             if self._closed or len(queue) >= self._max_queue:
                 return False
             queue.append(task)
             self._spawn_if_needed()
+            if not self._threads:
+                queue.pop()
+                return False
             self._cond.notify()
         return True
 

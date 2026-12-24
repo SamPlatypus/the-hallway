@@ -7,11 +7,12 @@ import os
 import time
 from typing import Annotated
 
-from hallway import Context, Field, tool
+from hallway import Context, Field, expand_path, tool
 
-# Of a file in the shared storage, Android knows when it was changed last.
-NEEDS = {"write": ["~/storage/shared/Download"]}
-FOLDER = os.path.expanduser("~/storage/shared/Download")
+# The folder is called differently on phones and on computers, but this name
+# works everywhere. There are also documents:, pictures:, camera: and others.
+NEEDS = {"write": ["downloads:"]}
+FOLDER = expand_path("downloads:")
 
 
 @tool(destructive=True, timeout=120)

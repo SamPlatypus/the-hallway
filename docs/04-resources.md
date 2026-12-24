@@ -11,7 +11,7 @@ be reached with tools.
 Say what may be seen when you start the server:
 
 ```
-$ hallway serve --read ~/storage/shared/Documents --write notes=~/notes \
+$ hallway serve --read documents: --write notes=~/notes \
       --database ~/budget.db --phone
 ```
 
@@ -27,6 +27,9 @@ $ hallway serve --read ~/storage/shared/Documents --write notes=~/notes \
 Nothing is shared without such an option. The other private things are `wifi`,
 `contacts`, `notifications`, `messages` and `calls`. They need the app *Termux:API* and
 its permissions.
+
+`documents:` is the folder with this name on every phone. `hallway share documents:` instead of
+the option shares it for good. [Mobile adaptation](06-mobile.md) describes both.
 
 For llama.cpp, put the same options into the file for `--mcp-servers-config`:
 

@@ -282,8 +282,8 @@ plan the day, it chose the prompt among six tools and followed it.
 | `hallway disable NAME`, `enable NAME` | Hides a prompt, and offers it again. |
 | `hallway serve --model [URL] --prompts DIR` | Uses a language model for steps, and another folder with prompts. |
 
-`--model` works with every command that uses the server. If `llama-server` needs a key, put
-it in the environment variable `HALLWAY_MODEL_KEY`.
+`--model` works with every command that uses the server, and `hallway config model on` turns it
+on for good. If `llama-server` needs a key, save it with `hallway secret HALLWAY_MODEL_KEY`.
 
 ## Integration points
 
@@ -379,7 +379,9 @@ phone or in the local network: addresses in the internet are refused.
 ```python
 from hallway.testing import FakeContext, fill
 
-story = TextPrompt("story", "{% step hero %}Invent a name.{% endstep %}Tell a story about {{ hero }}.")
+story = TextPrompt(
+    "story", "{% step hero %}Invent a name.{% endstep %}Tell a story about {{ hero }}."
+)
 ctx = FakeContext(samples=["Bo"], offers={"notes/hero.md": "Bo is a cat."})
 assert fill(story, ctx=ctx).text == "Tell a story about Bo."
 assert ctx.prompts == ["Invent a name."]

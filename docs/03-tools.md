@@ -43,6 +43,10 @@ The name, the type hints and the docstring are what the model learns about the t
 `Literal`, `Optional`, lists, `TypedDict`, dataclasses, enums, dates and paths all work as
 types. `ToolError` is for problems that the model should read; it can then try again.
 
+The decorator can say more: `read_only`, `destructive`, `idempotent` and `open_world` tell apps
+whether they have to ask the user first, `timeout=5` limits the time, and `min_battery=30` keeps
+a tool from running down the battery.
+
 `hallway new` without a name lists the templates: `basic`, `files`, `sqlite`, `program`,
 `web`, `ask` and `classes`, and those of the next two stages.
 
@@ -94,7 +98,7 @@ listed near the top of its file:
 
 ```python
 NEEDS = {
-    "read": ["~/storage/shared/Documents"],
+    "read": ["documents:"],  # or any other path
     "write": ["~/notes"],  # includes reading
     "network": ["192.168.1.20"],  # or True for every address
     "programs": ["termux-battery-status"],  # or True for every program
@@ -203,6 +207,8 @@ file:
 ```json
 {"mcpServers": {"phone": {"command": "hallway", "args": ["serve"]}}}
 ```
+
+If several apps use the tools, they can also share [one server in the background](06-mobile.md).
 
 ## Integration points
 

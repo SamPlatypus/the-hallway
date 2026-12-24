@@ -66,7 +66,7 @@ def running(store: Store, name: str | None = None) -> list[RunningServer]:
 
 def announce(store: Store, instance: str, server: Server) -> None:
     pid = os.getpid()
-    endpoints = [transport.endpoint() for transport in server.transports]
+    endpoints = [transport.endpoint() for transport in server.open_transports]
     record = {
         "name": server.name,
         "version": server.version,

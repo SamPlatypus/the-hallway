@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .app import Hallway as Hallway
     from .client import Client as Client, ClientError as ClientError
     from .device.model import LocalModel as LocalModel
+    from .device.paths import expand_path as expand_path
     from .errors import (
         CannotAsk as CannotAsk,
         ConfigError as ConfigError,
@@ -100,6 +101,7 @@ _EXPORTS = {
     "Tools": "hallway.tools.feature",
     "UnixTransport": "hallway.transport.unix",
     "User": "hallway.prompts.prompt",
+    "expand_path": "hallway.device.paths",
     "prompt": "hallway.prompts.prompt",
     "resource": "hallway.resources.resource",
     "tool": "hallway.tools.tool",

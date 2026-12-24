@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 
+from .device.paths import expand_path
 from .errors import NotFound, ToolError
 from .kit.context import Context, ContextLink
 
@@ -339,7 +340,7 @@ def load(path: str) -> Any:
 
     from .kit.loader import load_module, module_name
 
-    path = os.path.abspath(os.path.expanduser(path))
+    path = os.path.abspath(expand_path(path))
     if path.endswith(".md"):
         from .prompts.files import read_prompt
 

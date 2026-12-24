@@ -4,10 +4,11 @@ import json
 import threading
 import time
 import unittest
+from unittest import mock
 
 from hallway import ConfigError, LifecycleError, Limits, RpcError, Server
 from hallway.client import Client, ClientError
-from hallway.errors import InputRequired, RequestCancelled
+from hallway.errors import InputRequired, RequestCancelled, TransportError
 from hallway.protocol import jsonrpc, versions
 from hallway.server import lifecycle
 from hallway.server.cancel import CancelToken
@@ -17,7 +18,7 @@ from hallway.server.pool import WorkerPool
 from hallway.transport.framing import Outbox
 from hallway.transport.stdio import StreamSink
 
-from .support import INITIALIZED, ServerCase, initialize, legacy, modern, wait_until
+from .support import INITIALIZED, ServerCase, in_thread, initialize, legacy, modern, wait_until
 
 
 class Cancellation(unittest.TestCase):
@@ -118,6 +119,16 @@ class Pool(unittest.TestCase):
         pool.set_heavy_limit(3)
         wait_until(lambda: pool.stats()["heavy_running"] == 3)
         release.set()
+
+    def test_without_threads(self):
+        """A task that nobody can do must not wait for ever."""
+        pool = self.pool()
+        with mock.patch("threading.Thread.start", side_effect=RuntimeError("no more threads")):
+            self.assertFalse(pool.submit(lambda: None))
+        self.assertEqual(pool.stats()["queued"], 0)
+        done = threading.Event()
+        self.assertTrue(pool.submit(done.set))
+        self.assertTrue(done.wait(5))
 
     def test_failing_tasks_do_no_harm(self):
         pool = self.pool()
@@ -285,6 +296,63 @@ class LifeCycle(ServerCase):
         thread.join(5)
         self.assertEqual(reasons, ["the server is shutting down"])
         self.assertIn("shutting down", errors[0])
+
+    def test_what_was_not_begun_can_be_sent_again(self):
+        """That is how ``hallway connect`` knows what the next server may do."""
+        server = self.server()
+        started, release = threading.Event(), threading.Event()
+        server.method("x/work", lambda ctx, params: (started.set(), release.wait(5), {})[-1])
+        client = self.client(server)
+        first = in_thread(client.request, "x/work")
+        started.wait(5)
+        stopping = in_thread(server.stop)
+        wait_until(lambda: server.state == lifecycle.DRAINING)
+        with self.assertRaises(RpcError) as caught:
+            client.request("x/work")
+        self.assertEqual(caught.exception.message, jsonrpc.NOT_BEGUN)
+        release.set()
+        stopping()
+        self.assertEqual(first()["resultType"], "complete")
+
+    def test_a_transport_that_need_not_work(self):
+        class Transport:
+            name = "fragile"
+            is_broken = True
+            stops = 0
+
+            def start(self, server):
+                if self.is_broken:
+                    raise TransportError("the port is taken")
+
+            def stop_accepting(self):
+                pass
+
+            def stop(self):
+                self.stops += 1
+
+            def endpoint(self):
+                return {"type": "fragile"}
+
+        server, fragile = self.server(start=False), Transport()
+        server.add_transport(fragile, required=False)
+        server.start()
+        self.assertEqual(server.transport_problems, {fragile: "the port is taken"})
+        self.assertEqual(server.open_transports, [])
+        self.assertLogged("the port is taken. The server works without it", "warning")
+        self.client(server).ping()
+        server.stop()
+        self.assertEqual(fragile.stops, 0)
+        fragile.is_broken = False
+        server.start()
+        self.assertEqual(server.transport_problems, {})
+        self.assertEqual(server.open_transports, [fragile])
+        server.stop()
+        self.assertEqual(fragile.stops, 1)
+        fragile.is_broken = True
+        other = self.server(start=False)
+        other.add_transport(fragile)
+        with self.assertRaisesRegex(TransportError, "the port is taken"):
+            other.start()
 
     def test_stop_from_inside_a_request(self):
         server = self.server()
@@ -884,6 +952,16 @@ class AskingTheClient(Wire):
         result = client.call_tool("t")
         self.assertEqual(result["first"]["content"], {"echo": "Your name?"})
         self.assertEqual(result["second"], {"roots": [{"uri": "file:///r"}]})
+
+    def test_questions_have_numbers_of_their_own(self):
+        """A bridge can pass on those of several servers."""
+        numbers = []
+        for _ in range(2):
+            self.connection(self.serve())
+            self.ask(initialize(version="2025-06-18", capabilities={"elicitation": {}}))
+            self.conn.receive(json.dumps(INITIALIZED).encode(), self.conn.standalone)
+            numbers.append(self.ask(legacy(2, "tools/call", {"name": "t"}))["id"])
+        self.assertNotEqual(*numbers)
 
     def test_legacy_client_without_support(self):
         client = self.client(self.serve(), protocol="2024-11-05")

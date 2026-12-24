@@ -13,6 +13,7 @@ import sqlite3
 import time
 from urllib.parse import quote
 
+from ..device.paths import expand_path, why_not
 from ..errors import ConfigError, NotFound, ToolError
 from ..kit.context import Context
 from ..kit.reply import Reply
@@ -58,9 +59,12 @@ class SharedDatabase:
         description: str | None = None,
         tables: Sequence[str] | None = None,
     ) -> None:
-        full = os.path.realpath(os.path.expanduser(path))
-        if not os.path.isfile(full):
-            raise ConfigError(f"there is no database {path}")
+        full = os.path.realpath(expand_path(path))
+        problem = why_not(full)
+        if problem is None and not os.path.isfile(full):
+            problem = "It is not a file"
+        if problem is not None:
+            raise ConfigError(f"the database {path} cannot be shared. {problem}")
         with open(full, "rb") as file:
             if file.read(16) not in (b"SQLite format 3\0", b""):
                 raise ConfigError(f"{path} is not an SQLite database")
@@ -362,7 +366,7 @@ class Databases:
             raise ConfigError(
                 f"two databases are called {database.name}; give one of them another name"
             )
-        self.databases.append(database)
+        self.databases = [*self.databases, database]
 
     def tools(self) -> list[Tool]:
         from ..tools.tool import FunctionTool

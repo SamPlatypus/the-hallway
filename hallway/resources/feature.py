@@ -6,6 +6,7 @@ import json
 import time
 
 from .. import log
+from ..device.paths import is_from_app, is_place
 from ..errors import CannotAsk, NotFound, RpcError, ToolError
 from ..kit.inline import Shelf
 from ..protocol import jsonrpc, versions
@@ -64,9 +65,12 @@ class Resources:
         """
         self._shelf.add(*things)
 
-    def remove(self, uri: str) -> bool:
-        """Withdraw a resource or template that was added with :meth:`add`."""
-        return any(self._shelf.remove(kind, uri) for kind in (RESOURCE, TEMPLATE))
+    def remove(self, *uris: str) -> bool:
+        """Withdraw resources and templates that were added with :meth:`add`.
+
+        Returns False if there were none.
+        """
+        return self._shelf.remove((kind, uri) for uri in uris for kind in (RESOURCE, TEMPLATE)) > 0
 
     def updated(self, uri: str) -> None:
         """Tell the clients that have subscribed to a resource to read it again."""
@@ -137,11 +141,17 @@ class Resources:
     def address(self, name: str) -> str:
         """The address behind a short name, such as ``notes/todo.md``.
 
-        Shared files have one: the name of the folder, and the path inside. What
-        is an address already stays as it is.
+        Shared files have one: the name of the folder, and the path inside. They
+        can also be in a place such as ``documents:``. What is an address of this
+        server already stays as it is.
         """
-        if self.short_names is None or has_scheme(name.strip()):
+        text = name.strip()
+        if self.short_names is None:
             return name
+        if has_scheme(text):
+            means_file = is_place(text) or is_from_app(text)
+            if not means_file or self._knows(text):
+                return name
         return self.short_names(name)
 
     def _similar(self, uri: str) -> str:

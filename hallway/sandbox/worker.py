@@ -110,6 +110,7 @@ class Worker:
             # Android's own programs need more, and they would inherit it.
             memory=None if needs.programs else self._memory_mb << 20,
             file_size=setup["max_file"],
+            cores=tuple(setup.get("cores", ())),
         )
         guard = Guard(
             os.path.basename(path),

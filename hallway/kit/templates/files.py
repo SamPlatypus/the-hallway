@@ -6,13 +6,13 @@ Try it:  hallway call my_tool_write name=shopping.txt text="milk, bread"
 import os
 from typing import Annotated
 
-from hallway import Field, ToolError, tool
+from hallway import Field, ToolError, expand_path, tool
 
 # A plugin can only use what is listed here; everything else is refused. For a
-# folder that other apps can see as well, run termux-setup-storage once and use
-# "~/storage/shared/Documents" in both places.
+# folder that other apps can see as well, write "documents:notes" in both places,
+# and run termux-setup-storage once.
 NEEDS = {"write": ["~/notes"]}
-FOLDER = os.path.expanduser("~/notes")
+FOLDER = expand_path("~/notes")
 
 Name = Annotated[str, Field("The name of the file, such as shopping.txt")]
 

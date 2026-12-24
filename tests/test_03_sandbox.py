@@ -19,7 +19,7 @@ from hallway.client import Client
 from hallway.errors import RequestCancelled, RpcError
 from hallway.sandbox import guard as guards, limits, process
 from hallway.sandbox.guard import Guard, NotAllowed, code_folders, refusal_in
-from hallway.sandbox.needs import Needs, expand
+from hallway.sandbox.needs import Needs
 from hallway.server.cancel import CancelToken
 
 from .support import ROOT, ServerCase, in_thread, python_command, wait_until
@@ -1004,7 +1004,7 @@ class Declarations(unittest.TestCase):
         )
         self.assertEqual(Needs(needs.to_dict()).to_dict(), needs.to_dict())
         home = os.path.expanduser("~")
-        self.assertEqual(needs.resolved(expand)["read"], [f"{home}/a"])
+        self.assertEqual(needs.resolved()["read"], [f"{home}/a"])
         self.assertEqual(Needs(None).describe(), [])
         self.assertEqual(Needs({"programs": True}).describe(), ["run any program"])
         self.assertEqual(Needs({"network": ["a", "b"]}).describe(), ["use the network: a, b"])
@@ -1013,7 +1013,7 @@ class Declarations(unittest.TestCase):
         for raw, text in (
             ([], "must be a dict"),
             ({"reads": []}, "'reads' is unknown"),
-            ({"read": ["notes"]}, "must begin with / or ~"),
+            ({"read": ["notes"]}, "must begin with /, with ~ or"),
             ({"read": 5}, "must be a list of texts"),
             ({"read": [""]}, "must be a list of texts"),
             ({"network": "yes", "env": [1]}, "env must be a list"),

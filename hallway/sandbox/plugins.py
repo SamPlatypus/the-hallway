@@ -5,18 +5,18 @@ from __future__ import annotations
 import os
 
 from .. import log
+from ..device.paths import expand_path, is_android, is_shared, shorten
 from ..errors import Unavailable
 from ..kit.inline import SHORT_SECONDS, abilities, client_name
 from ..registry.definitions import KINDS
 from ..registry.folder import Folder
 from ..registry.registry import Entry
 from ..server.inner import InnerRequest
-from .needs import Needs, expand
+from .needs import Needs
 from .pool import Plugin, Sandbox
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from typing import Any
 
     from ..registry.registry import Registry
@@ -39,17 +39,17 @@ class PluginFolder(Folder):
         data: str | None = None,
         sandbox: Sandbox | None = None,
         priority: int = 10,
-        resolve: Callable[[str], str] = expand,
     ) -> None:
         super().__init__(path, self._load, priority=priority)
-        self.data = expand(data) if data else os.path.join(self.path, ".data")
+        own = os.path.join(self.path, ".data") if data is None else expand_path(data)
+        self.data = os.path.abspath(own)
         self.sandbox = sandbox or Sandbox()
-        #: Turns a path in ``NEEDS`` into one of the file system.
-        self.resolve = resolve
         self.registry: Registry | None = None
 
     def start(self, registry: Registry) -> None:
         self.registry = registry
+        if is_android() and is_shared(self.path):
+            _log.warning("other apps can change the plugins in %s", shorten(self.path))
         self.sandbox.start(registry.server)
 
     def stop(self) -> None:
@@ -107,7 +107,7 @@ class _FolderPlugin(Plugin):
         return self._source_error() is not None
 
     def resolved_needs(self) -> dict[str, Any]:
-        return self.needs.resolved(self._folder.resolve)
+        return self.needs.resolved()
 
 
 class PluginTarget:

@@ -3,7 +3,7 @@
 A plugin says so in a constant near the top of its file::
 
     NEEDS = {
-        "read": ["~/storage/shared/Documents"],
+        "read": ["documents:", "~/recipes"],     # see hallway/device/paths.py
         "write": ["~/notes"],                    # includes reading
         "network": ["192.168.1.20"],             # or True for everything
         "programs": ["termux-battery-status"],   # or True for all
@@ -23,11 +23,11 @@ from __future__ import annotations
 
 import os
 
-from ..errors import ToolError
+from ..device.paths import expand_path, folders_behind, is_place
+from ..errors import NotFound, ToolError
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from typing import Any
 
 _USES = {"resource": "resources", "tool": "tools", "prompt": "prompts"}
@@ -120,21 +120,32 @@ class Needs:
             f'file: NEEDS = {{"{_USES[kind]}": ["{key}"]}}'
         )
 
-    def resolved(self, resolve: Callable[[str], str]) -> dict[str, Any]:
-        """Like :meth:`to_dict`, with the final paths."""
+    def resolved(self) -> dict[str, Any]:
+        """Like :meth:`to_dict`, with the paths of this device."""
         values = self.to_dict()
         for key in ("read", "write"):
             if key in values:
-                values[key] = [resolve(path) for path in values[key]]
+                values[key] = [found for path in values[key] for found in _find(path)]
         return values
 
 
 def _paths(raw: dict[str, Any], key: str) -> list[str]:
     paths = _names(raw, key)
     for path in paths:
-        if not path.startswith(("/", "~")) and ":" not in path:
-            raise ValueError(f"NEEDS: {key}: {path!r} must begin with / or ~")
+        if not path.startswith(("/", "~")) and not is_place(path):
+            raise ValueError(
+                f"NEEDS: {key}: {path!r} must begin with /, with ~ or with a place such as "
+                "documents:, downloads:, camera: or shared:"
+            )
     return paths
+
+
+def _find(path: str) -> list[str]:
+    try:
+        full = os.path.abspath(expand_path(path))
+    except NotFound:
+        return []  # there is no memory card
+    return list(dict.fromkeys([full, *folders_behind(full)]))
 
 
 def _names(raw: dict[str, Any], key: str) -> list[str]:
@@ -151,8 +162,3 @@ def _names(raw: dict[str, Any], key: str) -> list[str]:
 def _names_or_all(raw: dict[str, Any], key: str) -> list[str] | bool:
     value = raw.get(key)
     return value if isinstance(value, bool) else _names(raw, key)
-
-
-def expand(path: str) -> str:
-    """The usual way to resolve a path in ``NEEDS``."""
-    return os.path.abspath(os.path.expanduser(path))

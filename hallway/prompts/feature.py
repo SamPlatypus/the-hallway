@@ -55,9 +55,9 @@ class Prompts:
         """
         self._shelf.add(*things)
 
-    def remove(self, name: str) -> bool:
-        """Withdraw a prompt that was added with :meth:`add`."""
-        return self._shelf.remove(PROMPT, name)
+    def remove(self, *names: str) -> bool:
+        """Withdraw prompts that were added with :meth:`add`. False if there were none."""
+        return self._shelf.remove((PROMPT, name) for name in names) > 0
 
     # -- as a part of a server --------------------------------------------
 

@@ -147,7 +147,8 @@ stateDiagram-v2
 * **restart** restarts the features while transports stay open. Requests that
   arrive meanwhile wait and are answered afterwards.
 * `Server.run()` adds signals: SIGTERM and Ctrl+C stop, a second one exits at
-  once, and SIGHUP restarts if `reload_on_hangup=True`.
+  once, and SIGHUP restarts if `reload_on_hangup=True`. With `on_signal`, a program
+  decides itself what a signal means.
 
 ## Integration points
 
@@ -164,6 +165,8 @@ sys.exit(server.run())
 ```
 
 **Embed it** in an application: call `server.start()` and `server.stop()` instead.
+`server.add_transport(transport, required=False)` lets it start even if this
+transport cannot, for example because its port is taken.
 `server.observe(callback)` reports state changes and finished requests,
 `server.status()` returns a snapshot.
 

@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 
 from . import __version__
+from .device.governor import Governor
+from .device.paths import expand_path
+from .home import Home
 from .prompts.bridge import PromptTools
 from .prompts.feature import Prompts
 from .registry.completion import Completion
@@ -22,48 +25,12 @@ if TYPE_CHECKING:
     from typing import Any, TypeVar, overload
 
     from .client import Client
+    from .config import Config
     from .device.model import LocalModel
+    from .manifest import Manifest
     from .server.core import Limits
 
     Function = TypeVar("Function", bound=Callable[..., Any])
-
-DEFAULT_HOME = "~/.hallway"
-
-
-class Home:
-    """The directory in which a server keeps its files."""
-
-    def __init__(self, path: str | None = None) -> None:
-        chosen = path or os.environ.get("HALLWAY_HOME") or DEFAULT_HOME
-        self.path = os.path.abspath(os.path.expanduser(chosen))
-        #: Python files that offer tools, resources and prompts.
-        self.plugins = os.path.join(self.path, "plugins")
-        #: Text files that are prompts.
-        self.prompts = os.path.join(self.path, "prompts")
-        #: One directory per plugin, for the plugin's own files.
-        self.data = os.path.join(self.path, "data")
-        self.registry = os.path.join(self.path, "registry.db")
-        self.socket = os.path.join(self.path, "server.sock")
-        self.token = os.path.join(self.path, "token")
-
-    def create(self) -> None:
-        """Make sure that it exists. Nobody else may look into it."""
-        os.makedirs(self.path, mode=0o700, exist_ok=True)
-        for path in (self.plugins, self.prompts, self.data):
-            os.makedirs(path, mode=0o700, exist_ok=True)
-
-    def read_token(self) -> str:
-        """The password for HTTP clients. Invented on first use."""
-        try:
-            with open(self.token, encoding="ascii") as file:
-                return file.read().strip()
-        except FileNotFoundError:
-            self.create()
-            token = os.urandom(16).hex()
-            fd = os.open(self.token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with open(fd, "w", encoding="ascii") as file:
-                file.write(token + "\n")
-            return token
 
 
 class Hallway:
@@ -85,7 +52,7 @@ class Hallway:
     and remembers what the user has switched off. With :attr:`share`, clients can
     read files, databases and more. The parts can be changed before the server
     starts: :attr:`server`, :attr:`registry`, :attr:`sandbox`, :attr:`tools`,
-    :attr:`resources` and :attr:`prompts`.
+    :attr:`resources`, :attr:`prompts` and :attr:`governor`.
     """
 
     def __init__(
@@ -104,6 +71,7 @@ class Hallway:
         instructions: str | Callable[[], str | None] | None = None,
         limits: Limits | None = None,
         sandbox: Sandbox | None = None,
+        governor: Governor | bool = True,
         **tool_options: Any,
     ) -> None:
         """
@@ -112,7 +80,8 @@ class Hallway:
         and what tools ask: the address of a llama-server, or a
         :class:`LocalModel`. ``builtin`` adds the tools ``now`` and
         ``calculate``. ``resource_tools`` lets clients that only know tools read
-        resources too. ``tool_options`` are those of :class:`Tools`, such as
+        resources too. ``governor`` goes easy on a phone whose battery or memory is
+        running out. ``tool_options`` are those of :class:`Tools`, such as
         ``max_text`` and ``calls_per_minute``.
         """
         self.home = None if home is None else Home(home)
@@ -123,12 +92,20 @@ class Hallway:
             description=description,
             instructions=instructions,
             limits=limits,
+            secret=None if self.home is None else self.home.read_secret,
         )
         self.registry = Registry(None if self.home is None else self.home.registry)
         self.server.mount(self.registry)
         self.sandbox = sandbox or Sandbox()
-        folders = [os.path.abspath(os.path.expanduser(path)) for path in plugins]
-        texts = [os.path.abspath(os.path.expanduser(path)) for path in prompts]
+        #: Watches battery and memory, unless it was not wanted.
+        self.governor = governor if isinstance(governor, Governor) else None
+        if governor is True:
+            self.governor = Governor()
+        if self.governor is not None:
+            self.governor.sandbox = self.sandbox
+            self.server.mount(self.governor)
+        folders = [os.path.abspath(expand_path(path)) for path in plugins]
+        texts = [os.path.abspath(expand_path(path)) for path in prompts]
         data_dir = ""
         if self.home is not None:
             folders.insert(0, self.home.plugins)
@@ -144,13 +121,12 @@ class Hallway:
         self.prompts = Prompts(self.registry, max_text=self.tools.max_text, data_dir=data_dir)
         self.server.mount(self.prompts)
         self.server.mount(PromptTools(self.prompts, max_text=self.tools.max_text))
-        if model is not None:
-            if isinstance(model, str):
-                from .device.model import LocalModel
-
-                model = LocalModel(model)
-            self.server.mount(model)
         self.server.mount(Completion(self.registry))
+        #: The language model that answers the steps of prompts, if there is one.
+        self.model: LocalModel | None = None
+        self.use_model(model)
+        #: What ``config.json`` says, if this server follows it.
+        self.manifest: Manifest | None = None
         #: Shares folders, databases, web services and facts about the phone.
         self.share = Sharing(
             self.tools,
@@ -163,6 +139,38 @@ class Hallway:
             from .tools import builtin as tools
 
             self.tools.add(*tools.TOOLS)
+
+    @staticmethod
+    def from_home(
+        home: str | None = None,
+        *,
+        adjust: Callable[[Config], object] | None = None,
+        **options: Any,
+    ) -> Hallway:
+        """A server that does what ``config.json`` in its home says.
+
+        That is what the ``hallway`` command runs. If the file changes, so does
+        the server. ``options`` are those of this class, and count more than the
+        file. ``adjust`` may change the settings whenever they were read. What
+        cannot be shared at the moment is in ``app.manifest.problems``.
+        """
+        from .manifest import build
+
+        return build(home, adjust=adjust, **options)
+
+    def use_model(self, model: str | LocalModel | None) -> None:
+        """Let another language model answer the steps of prompts, or none at all."""
+        from .server import inner
+
+        if isinstance(model, str):
+            from .device.model import LocalModel
+
+            model = LocalModel(model)
+        self.model = model
+        if model is None:
+            self.server.offers.pop(inner.MODEL, None)
+        else:
+            model.install(self.server)
 
     def _add_folders(self, plugins: list[str], prompts: list[str]) -> None:
         if plugins:

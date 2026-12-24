@@ -20,7 +20,7 @@ The framework is built in seven stages. Each has its own document.
 | 3. [Tool system](docs/03-tools.md) | Tools, sandbox, hot reload, templates, the `hallway` command | done |
 | 4. [Resource system](docs/04-resources.md) | Files, databases, web services and the phone as data, URI templates | done |
 | 5. [Prompt system](docs/05-prompts.md) | Texts with gaps that are filled in with notes, data and answers of tools; steps for small models | done |
-| 6. Mobile adaptation | Paths, battery and memory, background service | |
+| 6. [Mobile adaptation](docs/06-mobile.md) | Folders by name, a server in the background, settings, battery and memory, `hallway doctor` | done |
 | 7. Integration layer | Embedding, events, connectors, llama.cpp chat | |
 
 ## A first tool
@@ -40,11 +40,15 @@ connect llama.cpp.
 A model can also use what is on the phone. Nothing is shared unless you say so:
 
 ```
-python -m hallway serve --read ~/storage/shared/Documents --database ~/budget.db --phone
+python -m hallway share documents: ~/budget.db phone
+python -m hallway start
+python -m hallway doctor
 ```
 
-[Resource system](docs/04-resources.md) describes what a model can do with it, and how to
-offer data of your own.
+This shares a folder, a database and facts about the phone, starts a server in the background
+that all apps can use, and looks for what could be wrong.
+[Resource system](docs/04-resources.md) describes what a model can do with the data, and how to
+offer some of your own. [Mobile adaptation](docs/06-mobile.md) is about the server.
 
 Prompts are text files in `~/.hallway/prompts`. They can put in what is on the phone, and let
 a small model work in steps. [Prompt system](docs/05-prompts.md) begins with an example that

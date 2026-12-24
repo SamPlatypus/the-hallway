@@ -8,6 +8,7 @@ only legacy protocol versions have.
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 
 from .. import log
@@ -97,6 +98,7 @@ class Connection:
         self._active: dict[Hashable, RequestContext] = {}
         self._replies: dict[Hashable, _Reply] = {}
         self._ids = itertools.count(1)
+        self._own_name = ""
         server.connection_opened(self)
 
     # -- incoming messages -----------------------------------------------
@@ -289,7 +291,10 @@ class Connection:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Ask the client for something and wait for the answer."""
-        request_id = f"hallway-{next(self._ids)}"
+        # A client may still answer a question of the server before this one, so
+        # the same number must not mean something else now.
+        self._own_name = self._own_name or f"hallway-{os.urandom(4).hex()}"
+        request_id = f"{self._own_name}-{next(self._ids)}"
         key = jsonrpc.id_key(request_id)
         reply = _Reply()
         with self._lock:

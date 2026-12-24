@@ -13,6 +13,7 @@ import time
 from binascii import crc32
 
 from .. import log
+from ..device.paths import expand_path, is_shared
 from ..errors import NotFound
 from ..server.subscriptions import RESOURCES
 from .checks import leads_elsewhere, texts
@@ -40,7 +41,8 @@ MAX_FILES = 1000
 _MAX_SHARE = 0.1
 #: On shared storage, changes by other apps may go unnoticed. So have a look.
 _LOOK_SECONDS = 30.0
-_SHARED_STORAGE = ("/storage/", "/sdcard/", "/mnt/")
+#: The same while energy is saved.
+_SAVING_SECONDS = 300.0
 #: When to try again if the server is busy.
 _RETRY_SECONDS = 1.0
 
@@ -201,10 +203,7 @@ class Updates:
         found: dict[str, None] = {}
         for paths, _ in self._known.values():
             found.update((_nearest_folder(path), None) for path in paths)
-        self._is_shared_storage = any(
-            f"{os.path.realpath(path)}/".startswith(_SHARED_STORAGE)
-            for path in [*found, *self._trees]
-        )
+        self._is_shared_storage = any(is_shared(path) for path in [*found, *self._trees])
         for folder in self._trees:
             for path in walk_folders(folder):
                 if len(found) >= MAX_FOLDERS:
@@ -234,7 +233,10 @@ class Updates:
             timer.cancel()
         server = self._server
         if server is not None and self._watcher is not None and self._is_shared_storage:
-            self._timer = server.reactor.later(_LOOK_SECONDS, self._look)
+            governor = server.governor
+            is_saving = governor is not None and governor.saving
+            pause = _SAVING_SECONDS if is_saving else _LOOK_SECONDS
+            self._timer = server.reactor.later(pause, self._look)
 
     def _look(self) -> None:
         self._timer = None
@@ -243,6 +245,8 @@ class Updates:
 
     def _check(self) -> None:
         server = self._server
+        if server is not None and server.governor is not None:
+            server.governor.look()  # this may go on for hours without any request
         started = time.monotonic()
         self._is_waiting = False  # changes from now on need another check
         updated = []
@@ -273,7 +277,11 @@ class Updates:
 def _absolute(entry: Entry, path: str) -> str:
     """The path in a ``watch`` option. Relative ones start at the own folder."""
     data_dir: str = getattr(entry.target, "data_dir", "")
-    return os.path.join(data_dir, os.path.expanduser(path))
+    try:
+        path = expand_path(path)
+    except NotFound:
+        pass  # there is no memory card
+    return os.path.join(data_dir, path)
 
 
 def _nearest_folder(path: str) -> str:

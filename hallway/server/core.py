@@ -14,6 +14,7 @@ from ..errors import (
     LifecycleError,
     RequestCancelled,
     RpcError,
+    TransportError,
 )
 from ..protocol import jsonrpc, versions
 from . import lifecycle
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from typing import Any
 
+    from ..device.governor import Governor
     from ..transport.base import Transport
     from ..transport.reactor import Reactor
     from .connection import Connection
@@ -156,7 +158,7 @@ class Server:
         description: str | None = None,
         instructions: str | Callable[[], str | None] | None = None,
         limits: Limits | None = None,
-        secret: bytes | None = None,
+        secret: bytes | Callable[[], bytes] | None = None,
     ) -> None:
         self.name = name
         self.version = version
@@ -169,6 +171,9 @@ class Server:
         self.methods: dict[str, MethodSpec] = {}
         self.features: list[Any] = []
         self.transports: list[Transport] = []
+        #: What went wrong with transports that the server can do without.
+        self.transport_problems: dict[Transport, str] = {}
+        self._optional: set[Transport] = set()
         self.connections: set[Connection] = set()
         self.pool = WorkerPool(
             light=self.limits.light_threads,
@@ -182,6 +187,8 @@ class Server:
         #: What tools, resources and prompts can use of each other. See
         #: :mod:`hallway.server.inner`.
         self.offers: dict[str, Offer] = {}
+        #: Watches battery and memory, if it was mounted.
+        self.governor: Governor | None = None
         self._secret = secret
         self._reactor: Reactor | None = None
         self._control = threading.RLock()
@@ -219,17 +226,31 @@ class Server:
         self.features.append(feature)
         return feature
 
-    def add_transport(self, transport: Any) -> Any:
+    def add_transport(self, transport: Any, *, required: bool = True) -> Any:
+        """Add a way for clients to connect. Returns it, for convenience.
+
+        If it is not ``required``, the server starts without it when it does not
+        work, for example because another app uses the port.
+        """
         if self.state not in (lifecycle.CREATED, lifecycle.STOPPED):
             raise LifecycleError("transports must be added before the server starts")
         self.transports.append(transport)
+        if not required:
+            self._optional.add(transport)
         return transport
+
+    @property
+    def open_transports(self) -> list[Transport]:
+        """The transports that work."""
+        return [each for each in self.transports if each not in self.transport_problems]
 
     def observe(self, observer: Observer) -> Callable[[], None]:
         """Call ``observer(event, data)`` for server events. Returns a remover.
 
-        Events are ``"state"`` and ``"request"`` (one has finished). Observers
-        run on server threads and must be quick.
+        Events are ``"state"``, ``"request"`` (one has finished), those of the
+        features such as ``"tool"``, and ``"power"`` (energy or memory is saved
+        from now on, or not any more). Observers run on server threads and must
+        be quick.
         """
         self._observers.append(observer)
 
@@ -273,9 +294,15 @@ class Server:
         return self.instructions
 
     def secret(self) -> bytes:
-        """The key that protects ``requestState``. Random unless one was given."""
+        """The key that protects ``requestState``.
+
+        Random unless one was given, or a function that knows one. Only with a
+        lasting key can clients go on after the server was replaced by another.
+        """
         if self._secret is None:
             self._secret = os.urandom(32)
+        elif callable(self._secret):
+            self._secret = self._secret()
         return self._secret
 
     @property
@@ -300,7 +327,7 @@ class Server:
             "requests_running": len(running),
             "subscriptions": listening,
             "pool": self.pool.stats(),
-            "transports": [lifecycle.describe(t) for t in self.transports],
+            "transports": [lifecycle.describe(t) for t in self.open_transports],
         }
 
     # -- life cycle ------------------------------------------------------
@@ -319,7 +346,8 @@ class Server:
             try:
                 self.pool.open()
                 started = lifecycle.start_all(self.features, lambda f: f.start())
-                lifecycle.start_all(self.transports, lambda t: t.start(self))
+                self.transport_problems = {}
+                lifecycle.start_all(self.transports, self._start_transport)
             except BaseException as exc:
                 lifecycle.stop_all(started)
                 self.pool.close()
@@ -331,6 +359,15 @@ class Server:
             self._open_gate()
         self.emit("state", {"state": lifecycle.RUNNING})
 
+    def _start_transport(self, transport: Transport) -> None:
+        try:
+            transport.start(self)
+        except TransportError as exc:
+            if transport not in self._optional:
+                raise
+            _log.warning("%s. The server works without it", exc)
+            self.transport_problems[transport] = str(exc)
+
     def stop(self, reason: str = "stopped", *, grace: float | None = None) -> None:
         """Finish running requests, then stop. Safe to call more than once."""
         with self._control:
@@ -339,12 +376,12 @@ class Server:
             self._stop_reason = self._stop_reason or reason
             _log.debug("stopping: %s", reason)
             self.lifecycle.advance(lifecycle.DRAINING)
-            for transport in self.transports:
+            for transport in self.open_transports:
                 self._quietly(transport.stop_accepting)
-            self._shut_gate("The server is shutting down")
+            self._shut_gate(jsonrpc.NOT_BEGUN)
             self.hub.close_all()
             self._drain(self.limits.drain_seconds if grace is None else grace)
-            lifecycle.stop_all(self.transports)
+            lifecycle.stop_all(self.open_transports)
             for connection in list(self.connections):
                 connection.close("the server stopped")
             self.pool.close()
@@ -373,7 +410,7 @@ class Server:
                 lifecycle.start_all(self.features, lambda f: f.start())
             except BaseException as exc:
                 self._shut_gate("The server failed to restart")
-                lifecycle.stop_all(self.transports)
+                lifecycle.stop_all(self.open_transports)
                 for connection in list(self.connections):
                     connection.close("the server failed to restart")
                 self.pool.close()
@@ -403,17 +440,23 @@ class Server:
         """Block until the server has stopped. False if ``timeout`` passed."""
         return self.lifecycle.wait_for(lifecycle.STOPPED, lifecycle.FAILED, timeout=timeout)
 
-    def run(self, *, reload_on_hangup: bool = False) -> int:
+    def run(
+        self,
+        *,
+        reload_on_hangup: bool = False,
+        on_signal: Callable[[str], bool] | None = None,
+    ) -> int:
         """Start, block until stopped, and return a process exit code.
 
         SIGTERM and SIGINT stop the server; a second one ends the process at
         once. SIGHUP restarts it if ``reload_on_hangup`` is set, which suits a
         background service, and otherwise stops it, because the terminal that
-        owned the process is gone.
+        owned the process is gone. ``on_signal`` is called with the name of a
+        signal first, and nothing else happens if it returns True.
         """
         from .signals import run_until_stopped
 
-        return run_until_stopped(self, reload_on_hangup)
+        return run_until_stopped(self, reload_on_hangup, on_signal)
 
     @staticmethod
     def _quietly(action: Callable[[], object]) -> None:
@@ -440,7 +483,8 @@ class Server:
             left = [ctx for ctx in self._running if not ctx.long_lived]
         if not finished:
             for ctx in left:
-                ctx.fail(RpcError(jsonrpc.INTERNAL_ERROR, "The server is shutting down"))
+                text = "The server is shutting down before this was done"
+                ctx.fail(RpcError(jsonrpc.INTERNAL_ERROR, text))
 
     # -- the gate --------------------------------------------------------
 
@@ -472,7 +516,7 @@ class Server:
                     return
                 refusal = busy()
             elif self._gate == _SHUT:
-                refusal = RpcError(jsonrpc.INTERNAL_ERROR, "The server is shutting down")
+                refusal = RpcError(jsonrpc.INTERNAL_ERROR, jsonrpc.NOT_BEGUN)
         if refusal is not None:
             ctx.fail(refusal, early=True)
             return
@@ -491,6 +535,8 @@ class Server:
         if ctx.finished:  # cancelled while it was waiting for a thread
             self._forget_running(ctx)
             return
+        if self.governor is not None and spec.lane != INLINE:
+            self.governor.look()
         try:
             value = spec.handler(ctx, ctx.params)
         except InputRequired as need:

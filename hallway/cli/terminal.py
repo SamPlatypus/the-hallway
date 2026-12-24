@@ -7,10 +7,9 @@ import sys
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    import argparse
     from typing import Any
 
-    from ..device.model import LocalModel
+    from ..home import Home
 
 _STYLES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33"}
 
@@ -47,14 +46,25 @@ def report(level: str, component: str, message: str) -> None:
         print(styled(message, "yellow", sys.stderr), file=sys.stderr)
 
 
-def local_model(options: argparse.Namespace) -> LocalModel | None:
-    """The language model that ``--model`` names."""
-    if getattr(options, "model", None) is None:
-        return None
-    from ..device.model import DEFAULT_URL, LocalModel
+def tell_server(home: Home, *, quiet: bool = False) -> int:
+    """Say what the server in the background makes of a new setting.
 
-    # Others could see a password among the arguments of the program.
-    return LocalModel(options.model or DEFAULT_URL, key=os.environ.get("HALLWAY_MODEL_KEY", ""))
+    By asking, it also notices that there is one.
+    """
+    from ..background import control
+
+    facts = control.status(home.path)
+    if facts is None or "since" not in facts or quiet:
+        return 0
+    if facts["starting_again"]:
+        print("The server in the background starts again to use it.")
+        return 0
+    problems = facts["problems"]
+    for problem in problems.values():
+        print(styled(f"The server in the background: {problem}", "red"))
+    if not problems:
+        print("The server in the background uses it now.")
+    return 1 if problems else 0
 
 
 # -- questions of a tool -------------------------------------------------

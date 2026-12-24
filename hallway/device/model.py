@@ -33,6 +33,14 @@ _MAX_ANSWER_CHARS = 1_000_000
 _REPORT_SECONDS = 2.0
 
 
+class _Refused(ToolError):
+    """The model's server answers with an error."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class LocalModel(LocalService):
     """Lets a language model answer.
 
@@ -56,6 +64,59 @@ class LocalModel(LocalService):
             self.headers["Authorization"] = f"Bearer {key}"
         self.model = model
         self.seconds = seconds
+
+    def about(self, seconds: float = 3.0) -> dict[str, Any]:
+        """What the server of the model says about it.
+
+        ``name``, and from llama-server also ``context`` (for how many tokens
+        there is room), ``tools`` (whether its chat template knows them),
+        ``system`` (the same for a system prompt) and ``images``. Raises
+        :class:`ToolError` if nobody answers.
+        """
+        try:
+            facts = self._get("/props", seconds)
+        except _Refused as exc:
+            if exc.status not in (404, 405, 501):
+                raise
+            models = self._get("/v1/models", seconds).get("data") or [{}]
+            return {"name": self.model or str(models[0].get("id", "")).rpartition("/")[2]}
+        path = str(facts.get("model_alias") or facts.get("model_path") or "")
+        found: dict[str, Any] = {"name": path.rpartition("/")[2] or self.model}
+        room = (facts.get("default_generation_settings") or {}).get("n_ctx")
+        abilities = facts.get("chat_template_caps") or {}
+        for name, value in (
+            ("context", room),
+            ("tools", abilities.get("supports_tools")),
+            ("system", abilities.get("supports_system_role")),
+            ("images", (facts.get("modalities") or {}).get("vision")),
+        ):
+            if value is not None:
+                found[name] = value
+        return found
+
+    def _get(self, path: str, seconds: float) -> dict[str, Any]:
+        import http.client
+
+        connection = self.connect(seconds)
+        try:
+            connection.request("GET", self.base + path, headers=self.headers)
+            answer = connection.getresponse()
+            body = answer.read(_MAX_ANSWER_CHARS)
+        except ConnectionRefusedError:
+            raise self._absent() from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise ToolError(f"The language model at {self.origin} does not answer: {exc}") from exc
+        finally:
+            connection.close()
+        if answer.status != 200:
+            raise _Refused(answer.status, _explain(answer.status, body))
+        try:
+            facts = json.loads(body)
+        except ValueError:
+            facts = None
+        if not isinstance(facts, dict):
+            raise ToolError(f"What answers at {self.origin} is not a language model.")
+        return facts
 
     # -- as a part of a server --------------------------------------------
 
@@ -130,9 +191,7 @@ class LocalModel(LocalService):
                 f"The language model has said nothing for {duration(self.seconds)}."
             ) from None
         except ConnectionRefusedError:
-            raise CannotAsk(
-                f"There is no language model at {self.origin}. Is it running?", "sampling"
-            ) from None
+            raise self._absent() from None
         except (OSError, http.client.HTTPException, ToolError) as exc:
             if cancel is not None:
                 cancel.raise_if_cancelled()  # then that is the reason
@@ -145,6 +204,10 @@ class LocalModel(LocalService):
             if remove:
                 remove()
             connection.close()
+
+    def _absent(self) -> CannotAsk:
+        text = f"There is no language model at {self.origin}. Is it running?"
+        return CannotAsk(text, "sampling")
 
     def _request(self, params: dict[str, Any]) -> dict[str, Any]:
         from ..kit.content import clean

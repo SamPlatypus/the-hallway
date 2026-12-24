@@ -15,12 +15,14 @@ from .develop import (
     show_progress,
     summary,
 )
-from .terminal import answer_form, answer_url, local_model, styled
+from .terminal import answer_form, answer_url, styled
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import argparse
     from typing import Any
+
+    from ..device.model import LocalModel
 
 
 def prompts(options: argparse.Namespace) -> int:
@@ -47,9 +49,12 @@ def prompts(options: argparse.Namespace) -> int:
 
 
 def prompt(options: argparse.Namespace) -> int:
-    if options.answered and options.model is None:
-        options.model = ""  # the usual one
     app = open_app(options)
+    if options.answered and app.model is None:
+        from ..manifest import model_of
+
+        assert app.manifest is not None
+        app.use_model(model_of(app.manifest.config))
     with (
         app,
         app.client(
@@ -70,7 +75,8 @@ def prompt(options: argparse.Namespace) -> int:
                 ) from None
             raise HallwayError(exc.message) from None
     if options.answered:
-        return _answer(options, result["messages"])
+        assert app.model is not None
+        return _answer(app.model, result["messages"], raw=options.raw)
     if options.raw:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -86,19 +92,17 @@ def prompt(options: argparse.Namespace) -> int:
     return 0
 
 
-def _answer(options: argparse.Namespace, messages: list[dict[str, Any]]) -> int:
+def _answer(model: LocalModel, messages: list[dict[str, Any]], *, raw: bool) -> int:
     """Let the language model answer, and show the answer while it is being written."""
-    model = local_model(options)
-    assert model is not None
 
     def show(text: str) -> None:
         print(text, end="", flush=True)
 
     try:
-        answer = model.generate({"messages": messages}, on_text=None if options.raw else show)
+        answer = model.generate({"messages": messages}, on_text=None if raw else show)
     except ToolError as exc:
         raise HallwayError(str(exc)) from None
-    if options.raw:
+    if raw:
         print(json.dumps(answer, ensure_ascii=False, indent=2))
         return 0
     print()

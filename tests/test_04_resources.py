@@ -665,7 +665,7 @@ class Updates(AppCase):
         folder = os.path.realpath(self.folder)
         with (
             mock.patch.object(watch, "_EVENTS", 0x400),
-            mock.patch.object(updates, "_SHARED_STORAGE", (f"{folder}/",)),
+            mock.patch.object(updates, "is_shared", lambda path: path.startswith(folder)),
             mock.patch.object(updates, "_LOOK_SECONDS", 0.05),
             client.listen(uris=["n://a"]) as changes,
         ):

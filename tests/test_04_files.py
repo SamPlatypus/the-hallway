@@ -180,7 +180,7 @@ class AsResources(FilesCase):
     @unittest.skipIf(IS_ROOT, "root may read everything")
     def test_no_permission(self):
         os.chmod(self.write("notes/closed.txt", "x"), 0)
-        self.assertRefuses("/closed.txt", "termux-setup-storage", code=jsonrpc.INTERNAL_ERROR)
+        self.assertRefuses("/closed.txt", "has no right", code=jsonrpc.INTERNAL_ERROR)
 
     def test_strange_names(self):
         path = os.fsencode(self.notes) + b"/bad\xff.txt"
@@ -535,8 +535,12 @@ class AroundTheServer(FilesCase):
 
 class Details(ServerCase):
     def test_folders(self):
-        with self.assertRaisesRegex(ConfigError, "there is no folder"):
+        with self.assertRaisesRegex(ConfigError, "/exist cannot be shared. It does not exist"):
             SharedFolder("/does/not/exist")
+        with self.assertRaisesRegex(ConfigError, "It is not a folder"):
+            SharedFolder(__file__)
+        with self.assertRaisesRegex(ConfigError, "new cannot be created. Not a directory"):
+            SharedFolder(f"{__file__}/new", write=True)
         app = Hallway("test")
         path = self.tempdir()
         app.share.folder(path, "a")

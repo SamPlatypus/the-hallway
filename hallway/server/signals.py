@@ -12,6 +12,7 @@ from . import lifecycle
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Any
 
     from .core import Server
@@ -19,7 +20,11 @@ if TYPE_CHECKING:
 _log = log.get("server")
 
 
-def run_until_stopped(server: Server, reload_on_hangup: bool = False) -> int:
+def run_until_stopped(
+    server: Server,
+    reload_on_hangup: bool = False,
+    on_signal: Callable[[str], bool] | None = None,
+) -> int:
     """See :meth:`hallway.server.core.Server.run`."""
     # Python runs a signal handler only once the main thread executes Python
     # code again. A signal that arrives just before the thread blocks, or that
@@ -55,6 +60,8 @@ def run_until_stopped(server: Server, reload_on_hangup: bool = False) -> int:
             if number not in previous:
                 continue  # woken up by a change of state, or an unrelated signal
             name = signal.Signals(number).name
+            if not stopping and on_signal is not None and on_signal(name):
+                continue
             if number == hangup and reload_on_hangup and not stopping:
                 _log.info("restarting (%s)", name)
                 threading.Thread(target=_restart, args=(server,), daemon=True).start()

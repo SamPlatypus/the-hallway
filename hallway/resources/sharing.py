@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 
+from ..device.paths import expand_path
 from ..errors import ConfigError
 
 TYPE_CHECKING = False
@@ -25,7 +26,8 @@ if TYPE_CHECKING:
 class Sharing:
     """What an application shares, as :attr:`Hallway.share`::
 
-        app.share.folder("~/storage/shared/Documents", "documents")
+        app.share.folder("documents:")
+        app.share.folder("~/notes", write=True)
         app.share.database("~/budget.db")
         app.share.api("syncthing", "http://localhost:8384/rest")
         app.share.phone()
@@ -57,6 +59,7 @@ class Sharing:
         self._max_text = max(500, min(16_000, tools.max_text - 500))
         self._files: Files | None = None
         self._databases: Databases | None = None
+        self._phones: list[SharedPhone] = []
         self.apis: list[SharedApi] = []
 
     @property
@@ -83,7 +86,7 @@ class Sharing:
         from .file_tools import Files
         from .files import SharedFolder, is_inside
 
-        full = os.path.realpath(os.path.expanduser(path))
+        full = os.path.realpath(expand_path(path))
         is_data = bool(self._data) and is_inside(full, os.path.realpath(self._data))
         folder = SharedFolder(
             path,
@@ -151,7 +154,7 @@ class Sharing:
         if any(other.name == api.name for other in self.apis):
             raise ConfigError(f"two web services are called {api.name}")
         self._resources.add(*api.resources())
-        self.apis.append(api)
+        self.apis = [*self.apis, api]
         return api
 
     def phone(self, *private: str) -> SharedPhone:
@@ -166,4 +169,39 @@ class Sharing:
         phone = SharedPhone(private)
         self._resources.add(*phone.resources())
         self._tools.add(*phone.tools())
+        self._phones = [*self._phones, phone]
         return phone
+
+    def remove(self, name: str) -> bool:
+        """Stop sharing the folder, database or web service with this name.
+
+        ``"phone"`` also stands for the facts about the phone.
+        """
+        groups: list[tuple[Any, str]] = [
+            (self._files, "folders"),
+            (self._databases, "databases"),
+            (self, "apis"),
+            (self, "_phones"),
+        ]
+        for group, things in groups:
+            for thing in getattr(group, things, ()):
+                if thing.name.lower() == name.lower():
+                    self._withdraw(thing, group, things)
+                    return True
+        return False
+
+    def _withdraw(self, thing: Any, group: Any, things: str) -> None:
+        self._resources.remove(*(resource.uri for resource in thing.resources()))
+        owner = thing if group is self else group
+        before = owner.tools() if hasattr(owner, "tools") else []
+        # A new list, because calls may be going through the old one.
+        left = [other for other in getattr(group, things) if other is not thing]
+        setattr(group, things, left)
+        # The rest of the group needs the tools, but with other descriptions.
+        after = owner.tools() if before and left else []
+        kept = {tool.name for tool in after}
+        self._tools.remove(*(tool.name for tool in before if tool.name not in kept))
+        if after:
+            self._tools.add(*after)
+        if not self.folders:
+            self._resources.short_names = None

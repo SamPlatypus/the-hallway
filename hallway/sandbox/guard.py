@@ -17,6 +17,8 @@ import errno
 import os
 import sys
 
+from ..device.paths import signposts
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -116,6 +118,8 @@ class Guard:
             ),
             *_SYSTEM,
         ]
+        #: These may be read, but not what they lead to.
+        self._signposts = [os.path.realpath(path) for path in signposts()]
         self._looked_up = False
         self._checks: dict[str, Callable[..., None]] = {
             "open": self._open,
@@ -199,7 +203,9 @@ class Guard:
             raise
 
     def _check_read(self, path: Any) -> None:
-        if not self._is_within(path, self._readable):
+        if self._is_within(path, self._readable):
+            return
+        if os.path.realpath(os.fsdecode(path)) not in self._signposts:
             self._refuse("read", path, [*self._needs.read, *self._needs.write])
 
     def _check_write(self, path: Any) -> None:

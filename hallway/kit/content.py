@@ -9,6 +9,7 @@ import json
 import os
 import re
 
+from ..device.paths import expand_path
 from .reply import DATA, Reply
 
 TYPE_CHECKING = False
@@ -77,7 +78,7 @@ class _Media(Content):
         if isinstance(source, (bytes, bytearray, memoryview)):
             self.data = bytes(source)
         else:
-            with open(os.path.expanduser(source), "rb") as file:
+            with open(expand_path(os.fspath(source)), "rb") as file:
                 self.data = file.read()
         self.mime_type = mime_type or self._recognise()
 

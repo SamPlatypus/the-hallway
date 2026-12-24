@@ -33,6 +33,10 @@ MCP_CODES = (HEADER_MISMATCH, MISSING_CLIENT_CAPABILITY, UNSUPPORTED_PROTOCOL_VE
 # Only sent to clients that negotiated 2025-11-25 or earlier.
 LEGACY_RESOURCE_NOT_FOUND = -32002
 
+#: Answers a request that came when the server was about to stop. Nothing has
+#: been done for it, so a client can send it to the next server.
+NOT_BEGUN = "The server is shutting down"
+
 REQUEST = "request"
 NOTIFICATION = "notification"
 RESPONSE = "response"

@@ -17,6 +17,7 @@ import os
 import stat
 import time
 
+from ..device.paths import expand_path, folders_behind, name_of, why_not
 from ..errors import ConfigError, NotFound, ToolError
 from ..kit import mime
 from ..kit.content import Embedded
@@ -54,11 +55,11 @@ class SharedFolder:
         closed: Iterable[str] = (),
     ) -> None:
         """``closed`` are files and folders that nobody can reach through this one."""
-        given = os.path.abspath(os.path.expanduser(path))
+        full = os.path.abspath(expand_path(path))
         #: The real path. Android has several names for the same folder.
-        self.path = os.path.realpath(given)
+        self.path = os.path.realpath(folders_behind(full)[0])
         self._inside = os.path.join(self.path, "")
-        belongings = [os.path.realpath(os.path.expanduser(own)) for own in closed]
+        belongings = [os.path.realpath(own) for own in closed]
         if any(is_inside(self.path, own) for own in belongings):
             raise ConfigError(
                 f"{path} belongs to the server itself, so it cannot be shared. What is in there "
@@ -66,10 +67,17 @@ class SharedFolder:
             )
         self._closed = [own for own in belongings if is_inside(own, self.path)]
         if write:
-            os.makedirs(self.path, exist_ok=True)
-        if not os.path.isdir(self.path):
-            raise ConfigError(f"there is no folder {path}")
-        self.name = (name or os.path.basename(given) or "files").replace("/", "-")
+            try:
+                os.makedirs(self.path, exist_ok=True)
+            except OSError as exc:
+                reason = why_not(self.path, exc)
+                raise ConfigError(f"the folder {path} cannot be created. {reason}") from None
+        problem = why_not(self.path)
+        if problem is None and not os.path.isdir(self.path):
+            problem = "It is not a folder"
+        if problem is not None:
+            raise ConfigError(f"the folder {path} cannot be shared. {problem}")
+        self.name = (name or name_of(path) or "files").replace("/", "-")
         self.write = write
         self.description = description
         #: The most that is read of one file at once.
@@ -100,6 +108,31 @@ class SharedFolder:
 
     def relative(self, full: str) -> str:
         return full[len(self._inside) :]
+
+    def find(self, path: str) -> str | None:
+        """The relative path of an absolute one. None if it leads elsewhere.
+
+        Android has several names for the same folder, and does not care about
+        capital letters in its shared storage.
+        """
+        full = os.path.realpath(path)
+        if self.contains(full):
+            return self.relative(full)
+        try:
+            own = os.stat(self.path)
+        except OSError:
+            return None
+        inside: list[str] = []
+        name = "?"
+        while name:
+            try:
+                if os.path.samestat(os.stat(full), own):
+                    return "/".join(reversed(inside))
+            except OSError:
+                pass  # it need not exist
+            full, name = os.path.split(full)
+            inside.append(name)
+        return None
 
     def label(self, full: str) -> str:
         """The short name of a file: that of the folder and the path inside."""
@@ -407,11 +440,9 @@ def explain(exc: OSError, label: str) -> ToolError:
         return NotFound(f"There is no {label}")
     if isinstance(exc, IsADirectoryError):
         return ToolError(f"{label} is a folder")
-    if isinstance(exc, PermissionError):
-        return ToolError(
-            f"Access to {label} is not allowed. For the shared storage of Android, run "
-            "termux-setup-storage once"
-        )
+    if isinstance(exc, PermissionError) or exc.errno == errno.EROFS:
+        path = exc.filename if isinstance(exc.filename, str) else ""
+        return ToolError(f"Access to {label} is not possible. {why_not(path, exc)}")
     if exc.errno in (errno.ENOSPC, errno.EDQUOT):
         return ToolError(f"{label} cannot be written, because the storage is full")
     return ToolError(f"{label} cannot be used: {exc.strerror or exc}")

@@ -445,9 +445,9 @@ def _to_time(cls: Any) -> Convert:
 
 def _to_path(cls: Any) -> Convert:
     def convert(value: str) -> Any:
-        import os
+        from ..device.paths import expand_path
 
-        return cls(os.path.expanduser(value))
+        return cls(expand_path(value))
 
     return convert
 

@@ -72,9 +72,9 @@ class Tools:
             ready.append(thing)
         self._shelf.add(*ready)
 
-    def remove(self, name: str) -> bool:
-        """Withdraw a tool that was added with :meth:`add`."""
-        return self._shelf.remove("tool", name)
+    def remove(self, *names: str) -> bool:
+        """Withdraw tools that were added with :meth:`add`. False if there were none."""
+        return self._shelf.remove(("tool", name) for name in names) > 0
 
     # -- as a part of a server --------------------------------------------
 
@@ -153,6 +153,10 @@ class Tools:
             if checks_rate:
                 self._check_rate(request.principal)
             arguments = check_arguments(entry, arguments, repair=self.repair)
+            if "min_battery" in entry.extra:
+                from ..device.governor import check_battery
+
+                check_battery(entry.extra["min_battery"], entry.key)
             result: dict[str, Any] = entry.target.serve(arguments, request)
             check_result(entry, result)
         except ToolError as exc:

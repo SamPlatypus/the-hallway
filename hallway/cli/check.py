@@ -6,11 +6,13 @@ import os
 import time
 
 from .. import log
-from ..app import Hallway, Home
+from ..app import Hallway
+from ..device.paths import shorten
 from ..errors import HallwayError, NotFound
+from ..home import Home
 from ..protocol.uri import to_path
 from ..registry.definitions import KINDS
-from .develop import open_app, shown
+from .develop import open_app
 from .terminal import report, styled, wrap
 
 TYPE_CHECKING = False
@@ -37,7 +39,7 @@ def check(options: argparse.Namespace) -> int:
     if not options.names:
         paths = [*folder.units(), *PromptFolder(home.prompts).units()]
     if not paths:
-        print(f"There is nothing in {shown(home.plugins)} and {shown(home.prompts)}.")
+        print(f"There is nothing in {shorten(home.plugins)} and {shorten(home.prompts)}.")
         print("Start a plugin with: hallway new NAME")
         return 0
     good = True
@@ -65,9 +67,8 @@ def _find(home: Home, name: str) -> str:
     for path in (*places, name):
         if os.path.isfile(path) or os.path.isfile(os.path.join(path, "__init__.py")):
             return os.path.abspath(path)
-    raise HallwayError(
-        f"there is no plugin or prompt {name} in {shown(home.plugins)} or {shown(home.prompts)}"
-    )
+    where = f"{shorten(home.plugins)} or {shorten(home.prompts)}"
+    raise HallwayError(f"there is no plugin or prompt {name} in {where}")
 
 
 def _is_new(names: Names, kind: str, key: str, path: str) -> None:
