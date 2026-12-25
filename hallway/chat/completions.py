@@ -8,6 +8,8 @@ the app only sees the answer, and what was done as the thoughts of the model.
 
 from __future__ import annotations
 
+import itertools
+import json
 import os
 import threading
 import time
@@ -20,6 +22,7 @@ from ..transport.http1 import HttpError
 from ..transport.rest import body_of, reply
 from .agent import CALL, END, READING, RESULT, TEXT, Agent, Step
 from .approval import Approval
+from .kept import Kept
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -27,6 +30,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from ..app import Hallway
+    from ..device.model import LocalModel
     from ..transport.http import Exchange, HttpTransport
 
 _log = log.get("chat")
@@ -34,6 +38,8 @@ _log = log.get("chat")
 START = "/v1"
 #: How many apps may wait for an answer. The model works for one after the other.
 MAX_CHATS = 4
+#: Of how many apps it is known how their conversations begin.
+_MAX_OPENINGS = 16
 #: What an app may decide about the model.
 _OPTIONS = (
     "frequency_penalty",
@@ -60,6 +66,10 @@ class ChatApi:
         self._running = 0
         #: How the last conversations began, since an app sends all of it every time.
         self._situations: dict[tuple[str, ...], str] = {}
+        #: What the model has read about the tools, for every app.
+        self._kept: Kept | None = None
+        #: What apps have told the model first. The newest is at the end.
+        self._openings: dict[str, None] = {}
 
     def install(self, transport: HttpTransport) -> None:
         transport.routes[START] = self.serve
@@ -125,24 +135,50 @@ class ChatApi:
         from ..client import Client
         from ..client.links import MemoryLink
 
+        model = self._app.language_model()
         link = MemoryLink(self._app.server, principal=exchange.transport.principal)
         with Client(link, name="chat") as client:
             agent = Agent(
-                self._app.language_model(),
+                model,
                 client,
                 system=question.system or self._app.chat.system,
                 only=[] if question.is_plain else None,
                 confirm=Approval(self._app.chat, cancel=cancel),
                 options=question.options,
                 others=question.tools,
+                kept=self._kept_for(question, model),
                 situations=self._situations,
             )
-            steps = agent.run(question.messages, cancel=cancel)
+            steps = itertools.chain(
+                agent.recall(cancel=cancel), agent.run(question.messages, cancel=cancel)
+            )
             answer = _Answer(str(agent.facts().get("name") or "local"))
             if question.streams:
                 self._stream(exchange, answer, steps, agent, question)
             else:
                 self._collect(exchange, answer, steps, agent, question)
+
+    def _kept_for(self, question: _Question, model: LocalModel) -> Kept | None:
+        """What the model has read about the tools, if that is worth a file."""
+        if self._app.home is None or question.is_plain:
+            return None
+        if question.system or question.tools:
+            # Some apps tell the model what time it is. Such an opening never comes
+            # again, and a file for each would only wear out the storage.
+            opening = json.dumps([question.system, question.tools])
+            with self._lock:
+                is_new = opening not in self._openings
+                self._openings.pop(opening, None)
+                self._openings[opening] = None
+                if len(self._openings) > _MAX_OPENINGS:
+                    del self._openings[next(iter(self._openings))]
+            if is_new:
+                return None
+        kept = self._kept
+        if kept is None or kept.model.base != model.base:
+            kept = self._kept = Kept(model, self._app.home.llama)
+        kept.model = model  # it may have another key now
+        return kept
 
     def _stream(
         self,

@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import signal
 import socket
 import stat
 import struct
@@ -11,10 +12,9 @@ import time
 import unittest
 from unittest import mock
 
-from hallway import tool
-from hallway.chat import kept, llama
+from hallway import Hallway, tool
+from hallway.chat import Kept, kept, llama
 from hallway.chat.gguf import ModelFile, find_models
-from hallway.chat.kept import Kept
 from hallway.device.model import LocalModel
 from hallway.errors import HallwayError, ToolError
 from hallway.home import Home
@@ -68,6 +68,24 @@ class ModelFiles(ServerCase):
         self.assertEqual(model.template, GEMMA)
         self.assertEqual(model.size, os.path.getsize(model.path))
 
+    def test_memory(self):
+        def model(**numbers):
+            facts = [
+                (f"gemma3.{name.replace('__', '.')}", 4, struct.pack("<I", value))
+                for name, value in numbers.items()
+            ]
+            return ModelFile(write_model(self.path(), facts))
+
+        gemma = {"block_count": 34, "embedding_length": 2560, "attention__head_count": 8}
+        gemma["attention__head_count_kv"] = 4
+        size = {"attention__key_length": 256, "attention__value_length": 256}
+        self.assertEqual(model(**gemma, **size).token_bytes, 34 * 4 * 512 * 2)
+        shared = {"attention__shared_kv_layers": 20}
+        self.assertEqual(model(**gemma, **size, **shared).token_bytes, 14 * 4 * 512 * 2)
+        # Most models do not say how large a head is.
+        self.assertEqual(model(**gemma).token_bytes, 34 * 4 * 640 * 2)
+        self.assertEqual(model(block_count=34).token_bytes, 0)
+
     def test_who_needs_our_template(self):
         for template, wanted in (
             (GEMMA, True),
@@ -100,6 +118,12 @@ class ModelFiles(ServerCase):
         write_model(path, [("strange", 77, b"")], template="", architecture="x")
         # Everything that matters came before it.
         self.assertEqual(ModelFile(path).context, 32768)
+        with open(path, "rb") as file:
+            data = file.read().replace(b"tokenizer.chat_template", b"tokenizer.chat_somewhat")
+        with open(path, "wb") as file:
+            file.write(data)
+        with self.assertRaisesRegex(ToolError, "strange has the unknown type 77"):
+            ModelFile(path)
 
     def test_finding_them(self):
         home = self.tempdir()
@@ -157,8 +181,12 @@ class Commands(ServerCase):
         self.known = {
             *("--model", "--port", "--ctx-size", "--parallel", "--ctx-checkpoints"),
             *("--cache-ram", "--slot-save-path", "--threads", "--chat-template-file"),
-            *("--mcp-servers-config", "--api-key-file"),
+            *("--mcp-servers-config", "--api-key-file", "--swa-full"),
         }
+        self.memory = {"total": 12_000_000_000}
+        patch = mock.patch.object(llama.facts, "memory", side_effect=lambda: self.memory)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def command(self, **options):
         options = {"port": 8080, "known": self.known, **options}
@@ -167,7 +195,12 @@ class Commands(ServerCase):
         more = options.get("more", ())
         words = found[1 : len(found) - len(more)]
         self.assertEqual(found[len(found) - len(more) :], [*more])
+        if self.is_full:
+            words.insert(words.index("--swa-full") + 1, "")
         return dict(zip(words[::2], words[1::2], strict=True))
+
+    #: Whether the command has the only option without a value.
+    is_full = True
 
     def test_for_a_phone(self):
         with mock.patch.object(llama, "fast_cores", return_value=(4, 5, 6, 7)):
@@ -182,11 +215,26 @@ class Commands(ServerCase):
             self.assertNotIn("--threads", self.command(more=["--mmproj", "x"]))
 
     def test_room(self):
-        self.assertEqual(self.command(context=20000)["--ctx-size"], "20000")
         self.model.context = 2048
         self.assertEqual(self.command()["--ctx-size"], "2048")
         self.model.context = 0
         self.assertEqual(self.command()["--ctx-size"], "8192")
+        # Remembering all tokens in all layers would need more than going back to a few states.
+        self.is_full = False
+        self.assertEqual(self.command(context=20000)["--ctx-size"], "20000")
+
+    def test_little_memory(self):
+        self.model.size = 4_130_000_000
+        self.model.token_bytes = 139_264  # Gemma 3 with 4 billion parameters
+        self.assertAlmostEqual(llama.memory_for(self.model, 8192) / 1e9, 5.48, places=2)
+        for total, room in ((12.0, 8192), (7.4, 8192), (7.0, 4096), (4.0, 4096), (0.0, 8192)):
+            with self.subTest(total):
+                self.memory = {"total": int(total * 1e9)} if total else {}
+                self.assertEqual(llama.room_for(self.model), room)
+        self.memory = {"total": 1_000_000_000}
+        self.assertEqual(self.command(context=6000)["--ctx-size"], "6000")
+        self.model.context = 6000  # Half of it would be too little.
+        self.assertEqual(llama.room_for(self.model), 6000)
 
     def test_the_tools(self):
         path = self.command()["--mcp-servers-config"]
@@ -210,6 +258,7 @@ class Commands(ServerCase):
     def test_other_versions_and_models(self):
         self.model.template = "{{ tools }}"
         self.assertNotIn("--chat-template-file", self.command())
+        self.is_full = False
         options = self.command(known={"--model", "--port", "--ctx-size"})
         self.assertEqual([*options], ["--model", "--port", "--ctx-size"])
 
@@ -283,13 +332,15 @@ class Keeping(AgentCase):
     def paths(self):
         return [path for path, _, _ in self.fake.requests]
 
-    def prepare(self, agent):
+    def prepare(self, *tools):
+        """Begin a chat. Returns the agent, and the steps until it was ready."""
+        agent = self.agent(self.fake, *tools, kept=self.kept())
         self.fake.requests.clear()
         with mock.patch("hallway.chat.agent.WORTH_SECONDS", 0):
-            return list(agent.prepare(kept=self.kept()))
+            return agent, list(agent.prepare())
 
     def test_only_once(self):
-        steps = self.prepare(self.agent(self.fake, echo))
+        _, steps = self.prepare(echo)
         self.assertEqual((steps[0].done, steps[0].total), (3, 9))
         read = [body for path, _, body in self.fake.requests if path == "/completion"]
         self.assertEqual(len(read), 1)
@@ -298,28 +349,43 @@ class Keeping(AgentCase):
         self.assertRegex(read[0]["prompt"], "<assistant>OK.\n<user>$")
         self.assertIn("def echo", read[0]["prompt"])
         self.assertNotIn(time.strftime("%Y"), read[0]["prompt"])
-        self.assertEqual(self.paths()[-2:], ["/slots/0?action=save", "/v1/chat/completions"])
+        # It is loaded again at once, without the states that nobody needs.
+        self.assertEqual(self.slots(), ["restore", "save", "restore"])
+        self.assertEqual(self.paths()[-1], "/v1/chat/completions")
         # After the next start of llama-server, it remembers.
-        self.prepare(self.agent(self.fake, echo))
+        self.prepare(echo)
         self.assertNotIn("/completion", self.paths())
-        self.assertEqual(self.paths()[-2:], ["/slots/0?action=restore", "/v1/chat/completions"])
+        self.assertEqual(self.slots(), ["restore"])
+        self.assertEqual(self.paths()[-1], "/v1/chat/completions")
+
+    def slots(self):
+        """What was done with the files since the last look."""
+        return [path.partition("=")[2] for path in self.paths() if "/slots/0" in path]
 
     def test_not_worth_it(self):
+        agent = self.agent(self.fake, kept=self.kept())
         self.fake.requests.clear()
-        list(self.agent(self.fake).prepare(kept=self.kept()))
+        list(agent.prepare())
         self.assertIn("/completion", self.paths())
-        self.assertNotIn("/slots/0?action=save", self.paths())
+        self.assertEqual(self.slots(), ["restore", "restore"])
+
+    def test_without_files(self):
+        agent = self.agent(self.fake)
+        self.fake.requests.clear()
+        list(agent.prepare())
+        self.assertEqual(self.paths(), ["/v1/chat/completions"])
 
     def test_other_servers(self):
         """Which know nothing of all this."""
         del self.fake.pages["/slots/0?action=save"], self.fake.pages["/slots/0?action=restore"]
         self.fake.pages["/slots/0?action=save"] = (501, {"error": {"message": "not supported"}})
         self.fake.pages["/slots/0?action=restore"] = (501, {"error": {"message": "no"}})
-        self.prepare(self.agent(self.fake))
+        self.prepare()
         self.assertEqual(self.paths()[-1], "/v1/chat/completions")
         self.fake.pages["/apply-template"] = (404, {})
-        self.prepare(self.agent(self.fake))
-        self.assertEqual(self.paths(), ["/apply-template", "/v1/chat/completions"])
+        self.prepare()
+        self.assertEqual({*self.paths()}, {"/apply-template", "/v1/chat/completions"})
+        self.assertEqual(self.paths()[-1], "/v1/chat/completions")
 
     def test_no_more_than_needed(self):
         found = self.kept()
@@ -353,29 +419,57 @@ class Keeping(AgentCase):
         """The model has forgotten the tools, and remembers them from the file."""
         task = 5
         self.fake.pages["/slots"] = lambda _: (200, [{"id": 0, "id_task": task}, {"id": 1}])
-        agent = self.agent(self.fake, echo)
-        self.prepare(agent)
-        for number, wanted in ((5, []), (6, ["/slots/0?action=restore"]), (6, [])):
-            task = number
+        agent, _ = self.prepare(echo)
+
+        def ask(question="Hi"):
             self.fake.requests.clear()
-            agent.ask("Hi")
-            self.assertEqual(self.paths(), [*wanted, "/v1/chat/completions"])
+            agent.ask(question)
+            self.assertEqual(self.paths()[-1], "/v1/chat/completions")
+            return self.slots()
+
+        for number, wanted in ((5, []), (6, ["restore"]), (6, [])):
+            task = number
+            self.assertEqual(ask(), wanted)
         # Nobody knows what happened after a question that was not answered.
         self.fake.status = (500, {"message": "oh"})
         with self.assertRaises(ToolError):
             agent.ask("Hi")
         self.fake.status = None
         task = 7
-        self.fake.requests.clear()
-        agent.ask("Hi")
-        self.assertEqual(self.paths(), ["/v1/chat/completions"])
+        self.assertEqual(ask(), [])
         # Other servers do not tell. Then it makes no difference either.
         for page in ((404, {}), (200, {}), (200, []), (200, [{"id": 0}]), (200, [5])):
             self.fake.pages["/slots"] = page
-            agent.ask("Hi")
+            ask()
+            self.assertEqual(ask(), [])
+
+    def test_two_that_begin_differently(self):
+        self.fake.pages["/slots"] = (200, [{"id": 0, "id_task": 1}])
+        shared = self.kept()
+        agents = [self.agent(self.fake, echo, kept=shared, system=word) for word in ("A", "B")]
+        found = []
+        for index in (0, 0, 1, 1, 0):
             self.fake.requests.clear()
-            agent.ask("Hi")
-            self.assertEqual(self.paths(), ["/v1/chat/completions"])
+            with mock.patch("hallway.chat.agent.WORTH_SECONDS", 0):
+                list(agents[index].recall())
+            agents[index].ask("Hi")
+            found.append(self.slots())
+        new = ["restore", "save", "restore"]
+        self.assertEqual(found, [new, [], new, [], ["restore"]])
+
+    def test_new_tools(self):
+        """There may be other tools at any time. Then the file does not fit any more."""
+        app = Hallway("test", calls_per_minute=0)
+        agent = self.agent(self.fake, echo, app=app, kept=self.kept())
+        with mock.patch("hallway.chat.agent.WORTH_SECONDS", 0):
+            list(agent.prepare())
+        app.tools.remove("echo")
+        self.fake.requests.clear()
+        agent.ask("Hi")
+        self.assertEqual(self.slots(), ["restore"])  # which finds none
+        self.fake.requests.clear()
+        agent.ask("Hi")
+        self.assertEqual(self.slots(), [])
 
     def test_old_ones_are_deleted(self):
         found = self.kept()
@@ -393,9 +487,9 @@ class Keeping(AgentCase):
         before = self.fake.pages["/props"]
         for name, value in (("build_info", "b2"), ("model_path", "/other.gguf")):
             self.fake.pages["/props"] = (200, {**before[1], name: value})
-            self.assertFalse(found.recall("tools"))
+            self.assertFalse(self.kept().recall("tools"))
         self.fake.pages["/props"] = before
-        self.assertTrue(found.recall("tools"))
+        self.assertTrue(self.kept().recall("tools"))
 
 
 PROGRAM = """#!{python}
@@ -504,6 +598,17 @@ class Llama(ChatCase):
         # The next time, it need not be named.
         self.assertIn("two.gguf", self.succeed("llama", "--print"))
 
+    def test_closing_the_terminal(self):
+        """Else the model would stay in memory, and nobody would know."""
+        self.model_file()
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(number.name):
+                screen = self.screen()
+                screen.wait_for("Ctrl+C ends it.")
+                screen.process.send_signal(number)
+                self.assertEqual(screen.process.wait(10), 128 + number)
+                self.assertEnded()
+
     def test_with_the_chat(self):
         self.model_file()
         screen = self.screen("--chat")
@@ -525,7 +630,7 @@ class Llama(ChatCase):
         self.fail_with("too much memory", "llama", "--port", port)
         path = os.path.join(self.phone, "models", "tiny.gguf")
         with (
-            mock.patch("hallway.device.facts.memory", return_value={"total": 1 << 30}),
+            mock.patch("hallway.device.facts.memory", return_value={"total": 900_000_000}),
             open(path, "rb"),
         ):
             self.fail_with("Android may end it", "llama", "--port", port)

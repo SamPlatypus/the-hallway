@@ -7,6 +7,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -25,8 +26,6 @@ if TYPE_CHECKING:
     import argparse
     from typing import Any
 
-#: Besides the model itself, llama-server needs this much memory, more or less.
-_MORE_MEMORY = 1 << 30
 #: Reading some gigabytes from the storage of an old phone takes that long.
 _START_SECONDS = 600.0
 _GET_ONE = """\
@@ -43,13 +42,14 @@ def llama(options: argparse.Namespace) -> int:
     model = _choose(options.model, home)
     if model is None:
         return 1
+    room = options.context or server.room_for(model)
     url = _address(home, options.port)
     arguments = server.command(
         program,
         model,
         home,
         port=urlsplit(url).port or 80,
-        context=options.context or 0,
+        context=room,
         tools=not options.no_tools,
         known=server.known_options(program),
         more=options.more,
@@ -57,13 +57,15 @@ def llama(options: argparse.Namespace) -> int:
     if options.print:
         print(shlex.join(arguments))
         return 0
-    _check_memory(model)
+    _check_memory(model, room)
     client = LocalModel(url, key_file=home.model_key)
     if _is_there(client):
         raise HallwayError(
-            f"there is already a language model at {url}. End it, or use another port: --port"
+            f"there is already a language model at {url}. End it, for example with: "
+            "pkill llama-server. Or use another port: --port"
         )
     log = os.path.join(home.llama, "server.log")
+    _end_like_ctrl_c("SIGTERM", "SIGHUP")
     process = _start(arguments, log)
     try:
         about = _wait(process, client, model, log)
@@ -119,15 +121,15 @@ def _last(home: Home) -> str:
     return os.path.join(home.llama, "last")
 
 
-def _check_memory(model: ModelFile) -> None:
-    memory = facts.memory()
-    needed = model.size + _MORE_MEMORY
-    if not memory.get("total") or needed < memory["total"] * 0.75:
+def _check_memory(model: ModelFile, room: int) -> None:
+    total = facts.memory().get("total")
+    needed = server.memory_for(model, room)
+    if not total or needed < total * server.MEMORY_SHARE:
         return
     print(
         styled(
             f"This model needs about {needed / 1e9:.1f} GB of memory, and there are only "
-            f"{memory['total'] / 1e9:.1f} GB. Android may end it. A smaller one would be safer.",
+            f"{total / 1e9:.1f} GB. Android may end it. A smaller one would be safer.",
             "yellow",
             sys.stderr,
         ),
@@ -144,6 +146,22 @@ def _address(home: Home, port: int | None) -> str:
     usual = urlsplit(wanted if isinstance(wanted, str) else DEFAULT_URL)
     is_here = usual.hostname in ("127.0.0.1", "localhost") and usual.scheme == "http"
     return f"http://127.0.0.1:{port or (is_here and usual.port) or 8080}"
+
+
+def _end_like_ctrl_c(*names: str) -> None:
+    """Let these signals end this program properly, and llama-server with it.
+
+    SIGHUP comes when somebody closes the terminal. The other program would stay
+    behind, and keep some gigabytes of memory.
+    """
+
+    def end(number: int, _frame: object) -> None:
+        raise SystemExit(128 + number)
+
+    if threading.current_thread() is threading.main_thread():
+        for name in names:
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), end)
 
 
 def _is_there(client: LocalModel) -> bool:

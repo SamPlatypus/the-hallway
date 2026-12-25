@@ -539,6 +539,80 @@ class Completions(ApiCase):
         wait_until(works)
 
 
+class Remembering(ApiCase):
+    """The model reads about the tools only once, also if several apps use it."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = self.model("Hello")
+        self.task = 0
+        self.files = set()
+        self.fake.pages.update(
+            {
+                "/apply-template": lambda body: (200, {"prompt": self.render(body)}),
+                "/completion": lambda _: (200, {"stop": True}),
+                "/slots": lambda _: (200, [{"id": 0, "id_task": self.task}]),
+                "/slots/0?action=save": lambda body: self.save(body["filename"]),
+                "/slots/0?action=restore": lambda body: self.restore(body["filename"]),
+            }
+        )
+        patch = mock.patch("hallway.chat.agent.WORTH_SECONDS", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def render(body):
+        return "".join(f"<{m['role']}>{m['content']}\n" for m in body["messages"])
+
+    def save(self, name):
+        self.files.add(name)
+        return 200, {"n_saved": 9}
+
+    def restore(self, name):
+        return (200, {"n_restored": 9}) if name in self.files else (400, {})
+
+    def app_with(self, *tools, home):
+        app = Hallway("test", calls_per_minute=0, model=self.fake.url, home=home, plugins=())
+        app.tools.add(*tools)
+        return self.serve(app)
+
+    def done(self, *messages, **more):
+        """Ask something. Returns what has happened to the files."""
+        self.fake.requests.clear()
+        messages = [{"role": "user", "content": m} if isinstance(m, str) else m for m in messages]
+        body = {"messages": messages, **more}
+        self.assertEqual(self.request("POST", "/v1/chat/completions", body).status, 200)
+        paths = [path for path, _, _ in self.fake.requests]
+        self.assertEqual(paths[-1], "/v1/chat/completions")
+        return [path.partition("=")[2] for path in paths if "/slots/0" in path]
+
+    def test_only_once(self):
+        self.app_with(home=self.tempdir())
+        self.assertEqual(self.done("Hi"), ["restore", "save"])
+        self.assertEqual(self.done("Something else"), [])
+        self.task += 1  # Somebody else has used the model.
+        self.assertEqual(self.done("Hi"), ["restore"])
+        self.assertEqual(self.done("Without tools", tool_choice="none"), [])
+
+    def test_what_an_app_says_first(self):
+        """It may contain the time. Then no file is worth it."""
+        self.app_with(home=self.tempdir())
+        for minute in range(20):
+            now = {"role": "system", "content": f"It is 10:{minute:02}."}
+            self.assertEqual(self.done(now, "Hi"), [])
+        self.assertEqual(self.done(now, "Hi"), ["restore", "save"])
+        first = {"role": "system", "content": "It is 10:00."}
+        self.assertEqual(self.done(first, "Hi"), [])  # which was forgotten since
+        tools = [{"type": "function", "function": {"name": "wave"}}]
+        self.assertEqual(self.done("Hi", tools=tools), [])
+        self.assertEqual(self.done("Hi", tools=tools), ["restore", "save"])
+
+    def test_without_a_home(self):
+        self.app_with(home=None)
+        self.assertEqual(self.done("Hi"), [])
+        self.assertEqual([path for path, _, _ in self.fake.requests], ["/v1/chat/completions"])
+
+
 class Approvals(ApiCase):
     """Who decides what a model may change."""
 

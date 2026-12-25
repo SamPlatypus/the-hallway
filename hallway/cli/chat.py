@@ -74,6 +74,7 @@ def chat(options: argparse.Namespace) -> int:
             system=options.system or settings.system,
             only=options.only.replace(" ", ",").split(",") if options.only else None,
             confirm=Approval(settings, ask=dialog.asks(_may_it) if may_ask else None),
+            kept=Kept(model, home.llama),
         )
         talk = _Talk(agent, dialog, home, voice=options.voice)
         if question or piped or options.once:
@@ -240,7 +241,7 @@ class _Display:
 
     def _line(self, text: str, style: str = "dim") -> None:
         self._clear()
-        self._flow.finish()
+        self._flow.pause()
         text = " ".join(text.split("\n"))
         room = width() - 1
         text = text if len(text) <= room else f"{text[: room - 1]}…"
@@ -248,7 +249,7 @@ class _Display:
 
     def _status(self, text: str) -> None:
         """A line that the next one replaces."""
-        self._flow.finish()
+        self._flow.pause()
         line = styled(f"  {text}"[: width() - 1], "dim", sys.stderr)
         print(f"\r\x1b[K{line}", end="", file=sys.stderr, flush=True)
         self._has_status = True
@@ -289,7 +290,7 @@ class _Talk:
 
     def _ask_first(self, content: str, cancel: CancelToken) -> Iterator[Step]:
         """A script may ask one question at a time. The model need not read all of it again."""
-        yield from self._agent.recall(Kept(self._agent.model, self._home.llama), cancel)
+        yield from self._agent.recall(cancel=cancel)
         yield from self._ask(content, cancel)
 
     # -- many questions ---------------------------------------------------
@@ -394,13 +395,16 @@ class _Talk:
     def _listen(self) -> str:
         from ..device import voice
 
-        print(styled("  listening", "dim", sys.stderr), end="", file=sys.stderr, flush=True)
+        is_watched = sys.stderr.isatty()
+        if is_watched:
+            print(styled("  listening", "dim", sys.stderr), end="", file=sys.stderr, flush=True)
         try:
             heard = voice.listen()
         except ToolError as exc:
             raise HallwayError(str(exc)) from None
         finally:
-            print("\r\x1b[K", end="", file=sys.stderr, flush=True)
+            if is_watched:
+                print("\r\x1b[K", end="", file=sys.stderr, flush=True)
         print(f"> {heard}" if heard else "Nothing was heard.", file=sys.stderr)
         return heard
 
@@ -495,9 +499,8 @@ class _Talk:
         """Let the model read about the tools while the user is still typing."""
 
         def run() -> None:
-            kept = Kept(self._agent.model, self._home.llama)
             with contextlib.suppress(HallwayError):
-                for step in self._agent.prepare(kept=kept):
+                for step in self._agent.prepare():
                     self._read = step
 
         self._preparing = threading.Thread(target=run, name="prepare", daemon=True)

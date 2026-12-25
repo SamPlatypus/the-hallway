@@ -18,6 +18,8 @@ RUNNABLE = (
     "04-resources.md",
     "05-prompts.md",
     "06-mobile.md",
+    "07-connectors.md",
+    "07-events.md",
 )
 
 

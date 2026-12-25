@@ -18,6 +18,7 @@ from hallway.chat.form import Call
 from hallway.connectors import phone
 from hallway.device import apps, owner, question, termux
 from hallway.errors import RequestCancelled
+from hallway.kit.when import length_of, time_of_day
 from hallway.server.cancel import CancelToken
 
 from .support import pretend_programs, wait_until
@@ -451,18 +452,18 @@ class Phone(PhoneCase):
         return [name for name in self.names(self.ask(app)) if name.startswith("phone_")]
 
     def test_what_is_offered(self):
-        usual = ["alarm", "copy", "flashlight", "notify", "open", "share", "speak", "timer"]
+        usual = ["copy", "flashlight", "notify", "open", "remind", "share", "speak"]
         self.assertEqual(self.offered(self.plugged()), [f"phone_{name}" for name in usual])
         client = self.ask(self.plugged(also=list(self.ALL)))
         tools = {
             each["name"]: each for each in client.list_tools() if each["name"].startswith("phone_")
         }
-        self.assertEqual(len(tools), 14)
+        self.assertEqual(len(tools), 13)
         for name in ("photo", "sms", "call"):  # they ask themselves, every time
             self.assertTrue(tools[f"phone_{name}"]["_meta"]["hallway/asks"])
         approval = Approval(ChatSettings(), ask=lambda _: self.fail("asked twice"))
         self.assertTrue(approval(Call("phone_sms", {}), tools["phone_sms"]))
-        self.assertTrue(approval(Call("phone_timer", {}), tools["phone_timer"]))
+        self.assertTrue(approval(Call("phone_remind", {}), tools["phone_remind"]))
         # Another server may claim it as well, but nobody has to believe that.
         foreign = {"_meta": {"hallway/asks": True, "hallway/via": ["them"]}}
         self.assertFalse(Approval(ChatSettings(), ask=lambda _: "No")(Call("x", {}), foreign))
@@ -527,12 +528,12 @@ class Phone(PhoneCase):
         [shown] = self.shown()
         self.assertEqual((shown["title"], shown["content"]), ("Tea", "It is ready"))
 
-    def test_timer_and_alarm(self):
+    def test_reminders(self):
         client = self.ask(self.plugged())
         start = f"am start {apps._CHECK} --user 0 -a android.intent.action"
         extra = "android.intent.extra.alarm"
         self.assertEqual(
-            self.text(client, "phone_timer", minutes=90, label="Pizza"),
+            self.text(client, "phone_remind", when="in 1 h 30 min", label="Pizza"),
             "The timer rings in 1 hour and 30 minutes: Pizza.",
         )
         self.assertEqual(
@@ -542,28 +543,43 @@ class Phone(PhoneCase):
                 f"--es {extra}.MESSAGE Pizza"
             ],
         )
-        self.assertIn("up to 24 hours", self.complaint(client, "phone_timer"))
-        self.assertIn("up to 24 hours", self.complaint(client, "phone_timer", hours=25))
-        answer = self.text(client, "phone_alarm", time="7:30 pm")
+        for wrong in ("in 0 seconds", "25 hours", "2 days"):
+            self.assertIn("to 24 hours", self.complaint(client, "phone_remind", when=wrong))
+        answer = self.text(client, "phone_remind", when="at 7:30 pm")
         self.assertRegex(answer, r"^The alarm rings (today|tomorrow) at 19:30\.$")
         self.assertIn(f"--ei {extra}.HOUR 19 --ei {extra}.MINUTES 30", self.calls()[0])
-        self.assertIn("Write it like 07:30", self.complaint(client, "phone_alarm", time="25:00"))
+        for wrong in ("at 25:00", "90", "now()", "soon", "in 3 months", "tonight at 8"):
+            text = "Write it like: in 20 minutes, or: at 07:30."
+            self.assertIn(text, self.complaint(client, "phone_remind", when=wrong))
 
-    def test_times_of_day(self):
-        for text, expected in (
-            ("07:30", (7, 30)),
-            ("7.30", (7, 30)),
-            ("7h30", (7, 30)),
-            ("7", (7, 0)),
-            ("12 am", (0, 0)),
-            ("12:15 p.m.", (12, 15)),
-            ("11PM", (23, 0)),
+    def test_the_day_of_an_alarm(self):
+        def moment(text, now):
+            now = time.mktime(time.strptime(f"2026-12-{now}", "%Y-%m-%d %H:%M"))
+            with mock.patch.object(phone.time, "localtime", lambda at=now: local(at)):
+                return phone._moment(text)
+
+        local = time.localtime
+        for text, now, expected in (
+            ("at 06:45", "25 08:00", ("tomorrow", 6, 45)),
+            ("06:45", "25 06:00", ("today", 6, 45)),
+            ("tomorrow at 06:45", "25 08:00", ("tomorrow", 6, 45)),
+            ("At 6:45 AM tomorrow", "25 08:00", ("tomorrow", 6, 45)),
+            ("tomorrow at 06:45", "25 02:00", ("today", 6, 45)),  # before going to bed
+            ("today, 17:00", "25 08:00", ("today", 17, 0)),
+            ("noon", "25 08:00", ("today", 12, 0)),
+            ("2026-12-25 17:00", "25 08:00", ("today", 17, 0)),
+            ("2027-01-01T07:00", "31 23:00", ("tomorrow", 7, 0)),
         ):
-            with self.subTest(text):
-                self.assertEqual(phone._time_of_day(text), expected)
-        for text in ("24:00", "13 pm", "0 am", "7:60", "soon", ""):
-            with self.subTest(text), self.assertRaises(ToolError):
-                phone._time_of_day(text)
+            with self.subTest(text, now=now):
+                self.assertEqual(moment(text, now), expected)
+        for text, now, problem in (
+            ("today at 06:45", "25 08:00", "It is 08:00 already"),
+            ("tomorrow at 10:00", "25 08:00", "within the next 24 hours"),
+            ("2026-12-27 10:00", "25 08:00", "within the next 24 hours"),
+            ("2026-12-25 07:00", "25 08:00", "It is 08:00 already"),
+        ):
+            with self.subTest(text, now=now), self.assertRaisesRegex(ToolError, problem):
+                moment(text, now)
 
     def test_opening(self):
         client = self.ask(self.plugged())
@@ -660,6 +676,65 @@ class Phone(PhoneCase):
         ):
             with self.subTest(settings), self.assertRaisesRegex(ConfigError, problem):
                 phone.Phone(**settings)
+
+
+class Times(unittest.TestCase):
+    """What people and models write when something shall happen."""
+
+    def test_lengths(self):
+        for text, expected in (
+            ("in 20 minutes", 1200),
+            ("9 min", 540),
+            ("90 seconds", 90),
+            ("90s", 90),
+            ("1 h 15 min", 4500),
+            ("in 1 hour and 30 minutes", 5400),
+            ("2 hours, 5 minutes & 3 sec.", 7503),
+            ("1h30m", 5400),
+            ("1.5 h", 5400),
+            ("1,5 Stunden", 5400),
+            ("half an hour", 1800),
+            ("in an hour", 3600),
+            ("an hour and a half", 5400),
+            ("in one and a half hours", 5400),
+            ("in 2 and a half hours", 9000),
+            ("a quarter of an hour", 900),
+            ("in 12 Minuten", 720),
+            ("3 minutos", 180),
+            ("2 heures et 10 minutes", 7800),
+            ("45 Sekunden", 45),
+            ("1 day", 86400),
+            ("00:09:30", 570),
+            ("0 seconds", 0),
+        ):
+            with self.subTest(text):
+                self.assertEqual(length_of(text), expected)
+        for text in (
+            *("", "in", "90", "07:30", "7 pm", "soon", "in 3 months", "2 weeks", "5 minutes ago"),
+            *("-5 minutes", "20 minutes or so", "5 minutes 3", "at 5 minutes", "now()", "minutes"),
+        ):
+            with self.subTest(text):
+                self.assertIsNone(length_of(text))
+
+    def test_times_of_day(self):
+        for text, expected in (
+            ("07:30", (7, 30)),
+            ("07:30:00", (7, 30)),
+            ("7.30", (7, 30)),
+            ("7", (7, 0)),
+            ("19 h", (19, 0)),
+            ("12 am", (0, 0)),
+            ("12:15 p.m.", (12, 15)),
+            ("11PM", (23, 0)),
+            ("19 Uhr", (19, 0)),
+            ("6 o'clock", (6, 0)),
+            ("Noon", (12, 0)),
+        ):
+            with self.subTest(text):
+                self.assertEqual(time_of_day(text), expected)
+        for text in ("24:00", "13 pm", "0 am", "7:60", "soon", "", "now()", "7 30", "7h30"):
+            with self.subTest(text):
+                self.assertIsNone(time_of_day(text))
 
 
 class PhoneEvents(PhoneCase):

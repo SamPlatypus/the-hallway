@@ -168,7 +168,9 @@ def _asked_for(options: argparse.Namespace, home: Home, config: Config) -> Setti
         settings = dict(config["connectors"].get(options.name, {}))
     given = dict(each.split("=", 1) for each in pairs)
     try:
-        kind = kinds.kind_of(options.name, {**settings, **given}, home.connectors)
+        # What counts for requests.switch=... is that there are requests.
+        whole = {**settings, **{key.partition(".")[0]: text for key, text in given.items()}}
+        kind = kinds.kind_of(options.name, whole, home.connectors)
     except ConfigError:
         raise ConfigError(
             f"it is not clear what {options.name} is. After the name comes its address, or -- and "

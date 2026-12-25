@@ -124,7 +124,9 @@ class Agent:
     ``only`` are the names of the tools that it may use. ``confirm`` is asked
     before a tool changes something. ``options`` are more settings for the model,
     such as ``temperature``. ``others`` are tools that somebody else carries out:
-    if the model wants to use one, the answer ends with the call.
+    if the model wants to use one, the answer ends with the call. With ``kept``, the
+    model has to read about the tools only once, and not again after every start of
+    llama-server, or whenever somebody else has used it.
 
     ::
 
@@ -144,6 +146,7 @@ class Agent:
         max_rounds: int = MAX_ROUNDS,
         options: dict[str, Any] | None = None,
         others: Sequence[Tool] = (),
+        kept: Kept | None = None,
         situations: dict[tuple[str, ...], str] | None = None,
     ) -> None:
         self.model = model
@@ -165,7 +168,9 @@ class Agent:
         self._facts: dict[str, Any] | None = None
         self._situations = {} if situations is None else situations
         self._form: Native | Written = Written()
-        self._kept: Kept | None = None
+        self._kept = kept
+        #: What is the same in every conversation, and for which tools that is so.
+        self._known: tuple[Any, str] = (None, "")
         self._bytes_per_token = _BYTES_PER_TOKEN
 
     # -- what the model hears first ---------------------------------------
@@ -231,49 +236,51 @@ class Agent:
         more = f", and {len(files) - len(names)} more" if len(files) > len(names) else ""
         return ", ".join(names) + more
 
-    def prepare(
-        self, *, kept: Kept | None = None, cancel: CancelToken | None = None
-    ) -> Iterator[Step]:
+    def prepare(self, *, cancel: CancelToken | None = None) -> Iterator[Step]:
         """Let the model read what comes before every question.
 
         That takes longer than the answer on many phones. It can happen while the
-        user is still typing. The steps say how far it is. With ``kept`` it has to
-        read about the tools only once, and not again after every start of
-        llama-server, or whenever somebody else has used the model.
+        user is still typing. The steps say how far it is.
         """
-        if kept is not None:
-            yield from self.recall(kept, cancel)
+        yield from self.recall(cancel=cancel)
         self.facts()
         question: Message = {"role": "user", "content": "Hello"}
         yield from _progress(self._chat(self.tools(), [question], True, cancel, max_tokens=1))
 
-    def recall(self, kept: Kept, cancel: CancelToken | None = None) -> Iterator[Step]:
-        """Let the model know what is the same in every conversation.
+    def recall(self, *, cancel: CancelToken | None = None) -> Iterator[Step]:
+        """Let the model know what is the same in every conversation, if this has ``kept``.
 
         It comes from a file, or the model reads it and there is a file afterwards.
         """
         self.facts()
-        tools = self.tools()
-        self._kept = kept
-        texts = []
-        for word in ("Anything", "Something else"):
-            question: Message = {"role": "user", "content": word}
-            request = self._form.request(
-                self.opening(), tools, [question], situation=word, rules=_RULES
-            )
-            try:
-                answer = self.model.post("/apply-template", request)
-            except ToolError:
-                return  # this is not llama-server
-            texts.append(str(answer.get("prompt", "")))
-        beginning = os.path.commonprefix(texts)
-        if not beginning or kept.recall(beginning):
+        beginning = self._beginning(self.tools())
+        if self._kept is None or not beginning or self._kept.recall(beginning):
             return
         started = time.monotonic()
         request = {"prompt": beginning, "n_predict": 0, "id_slot": 0}
         yield from _progress(self.model.stream("/completion", request, cancel=cancel))
         if time.monotonic() - started > WORTH_SECONDS:
-            kept.keep(beginning)
+            self._kept.keep(beginning)
+
+    def _beginning(self, tools: Sequence[Tool]) -> str:
+        """What is the same in every conversation, as the model reads it.
+
+        Empty if it is not needed, or if this is not llama-server.
+        """
+        about = (self.opening(), tools)
+        if self._kept is None or self._known[0] == about:
+            return self._known[1]
+        texts = []
+        for word in ("Anything", "Something else"):
+            question: Message = {"role": "user", "content": word}
+            request = self._form.request(about[0], tools, [question], situation=word, rules=_RULES)
+            try:
+                answer = self.model.post("/apply-template", request)
+            except ToolError:
+                return ""
+            texts.append(str(answer.get("prompt", "")))
+        self._known = (about, os.path.commonprefix(texts))
+        return self._known[1]
 
     # -- answering --------------------------------------------------------
 
@@ -451,8 +458,9 @@ class Agent:
     ) -> Iterator[dict[str, Any]]:
         """Send what fits into the memory of the model."""
         opening = self.opening()
-        if self._kept is not None:
-            self._kept.recover()
+        beginning = self._beginning(tools)
+        if self._kept is not None and beginning:
+            self._kept.recall(beginning)
 
         def write(chosen: Sequence[Message], situation: str) -> dict[str, Any]:
             return self._form.request(
@@ -469,8 +477,8 @@ class Agent:
             try:
                 request = {**self.options, **request, **options}
                 yield from self.model.chat(request, cancel=cancel)
-                if self._kept is not None:
-                    self._kept.note()
+                if self._kept is not None and beginning:
+                    self._kept.note(beginning)
                 return
             except TooLong as exc:
                 if attempt == 3 or not exc.tokens:

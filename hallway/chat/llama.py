@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 
-from ..device import termux
+from ..device import facts, termux
 from ..device.cores import fast_cores
 from ..errors import HallwayError
 
@@ -30,8 +30,17 @@ if TYPE_CHECKING:
 PROGRAM = "llama-server"
 #: For how many tokens there is room. The tools of a usual server need a quarter of it.
 CONTEXT = 8192
+#: What is still enough, if the phone has little memory.
+MIN_CONTEXT = 4096
+#: How much of the memory of a phone a model may need. The rest is for Android.
+MEMORY_SHARE = 0.75
+#: What llama-server needs besides the model and the conversation.
+_MORE_BYTES = 210_000_000
+#: What it needs for a token if the file of the model does not say. That is much.
+_TOKEN_BYTES = 140_000
 #: States to which the model can go back without reading everything again. One is the
-#: end of the tools, and the last answer needs up to three. See docs/07.
+#: end of the tools, and the last answer needs up to three. This only matters if
+#: ``--swa-full`` is not used, or if a model cannot go back in another way.
 CHECKPOINTS = 4
 #: Room for conversations that others have interrupted, in MB. A model with 4 billion
 #: parameters needs more than 500 for each of them, which is a lot on a phone. Instead,
@@ -80,7 +89,7 @@ def command(
     more: Sequence[str] = (),
 ) -> list[str]:
     """How to start llama-server. ``more`` are options of the user, which win."""
-    room = context or min(CONTEXT, model.context or CONTEXT)
+    room = context or room_for(model)
     options: dict[str, Any] = {
         "--model": model.path,
         "--port": port,
@@ -90,6 +99,11 @@ def command(
         "--cache-ram": CACHE_MB,
         "--slot-save-path": home.llama,
     }
+    if room <= CONTEXT:
+        # Gemma 3 looks at the last 1024 tokens in most of its layers, and llama-server
+        # forgets the others there. Then every new conversation reads all the tools
+        # again. Up to this room, remembering them needs no more than the checkpoints.
+        options["--swa-full"] = None
     cores = fast_cores()
     if cores:
         options["--threads"] = len(cores)
@@ -102,8 +116,22 @@ def command(
     found = [program]
     for name, value in options.items():
         if name in known:
-            found += [name, str(value)]
+            found += [name] if value is None else [name, str(value)]
     return [*found, *more]
+
+
+def memory_for(model: ModelFile, room: int) -> int:
+    """How many bytes the model needs, with room for so many tokens."""
+    return model.size + (model.token_bytes or _TOKEN_BYTES) * room + _MORE_BYTES
+
+
+def room_for(model: ModelFile) -> int:
+    """For how many tokens there should be room on this phone."""
+    room = min(CONTEXT, model.context or CONTEXT)
+    total = facts.memory().get("total", 0)
+    while total and room // 2 >= MIN_CONTEXT and memory_for(model, room) > total * MEMORY_SHARE:
+        room //= 2
+    return room
 
 
 def template() -> str:

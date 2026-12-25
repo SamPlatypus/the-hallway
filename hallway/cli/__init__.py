@@ -27,7 +27,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # Whatever comes behind -- is for another program.
         has_more = given[:1] in (["llama"], ["plug"]) and "--" in given
         cut = given.index("--") if has_more else len(given)
-        options = _parser().parse_args(_with_values(given[:cut]))
+        parser = _parser()
+        options, rest = parser.parse_known_args(_with_values(given[:cut]))
+        # The module argparse gives up when words go on after an option.
+        if rest and (not options.rest or any(word.startswith("-") for word in rest)):
+            parser.error(f"unrecognized arguments: {' '.join(rest)}")
+        if rest:
+            setattr(options, options.rest, [*getattr(options, options.rest), *rest])
         options.more = given[cut + 1 :]
         if options.log:
             log.configure(options.log)
@@ -94,7 +100,7 @@ def _parser() -> argparse.ArgumentParser:
 
     def command(name: str, run: str, text: str, *, shares: bool = False, asks: bool = False) -> Any:
         found = commands.add_parser(name, help=text, description=text)
-        found.set_defaults(run=_lazy(run))
+        found.set_defaults(run=_lazy(run), rest="")
         found.add_argument(
             "--home", metavar="DIR", help="where plugins and settings are (default: ~/.hallway)"
         )
@@ -111,6 +117,11 @@ def _parser() -> argparse.ArgumentParser:
         if shares:
             sharing.add_options(found)
         return found
+
+    def several(found: Any, name: str, **options: Any) -> None:
+        """Any number of words. They may also follow after an option."""
+        found.add_argument(name, nargs="*", **options)
+        found.set_defaults(rest=name)
 
     serve = command("serve", "serve:serve", "Run the server.", shares=True, asks=True)
     serve.add_argument(
@@ -177,13 +188,13 @@ def _parser() -> argparse.ArgumentParser:
         "Load plugins, prompts and connectors, and point out what could be better.",
         shares=True,
     )
-    check.add_argument("names", nargs="*", metavar="NAME", help="names or files (default: all)")
+    several(check, "names", metavar="NAME", help="names or files (default: all)")
 
     call = command(
         "call", "develop:call", "Use a tool, the way a language model does.", shares=True, asks=True
     )
     call.add_argument("tool")
-    call.add_argument("arguments", nargs="*", metavar="NAME=VALUE")
+    several(call, "arguments", metavar="NAME=VALUE")
     call.add_argument("--json", metavar="OBJECT", help="all arguments as a JSON object")
     call.add_argument("--raw", action="store_true", help="show the whole result as JSON")
 
@@ -205,7 +216,7 @@ def _parser() -> argparse.ArgumentParser:
         "prompt", "prompts:prompt", "Fill in a prompt, the way an app does.", shares=True, asks=True
     )
     prompt.add_argument("prompt", metavar="NAME")
-    prompt.add_argument("arguments", nargs="*", metavar="NAME=VALUE")
+    several(prompt, "arguments", metavar="NAME=VALUE")
     prompt.add_argument(
         "--run", dest="answered", action="store_true", help="let the language model answer it"
     )
@@ -214,7 +225,7 @@ def _parser() -> argparse.ArgumentParser:
     chat = command(
         "chat", "chat:chat", "Talk with the language model, which uses the tools.", shares=True
     )
-    chat.add_argument("question", nargs="*", help="answer only this (default: a conversation)")
+    several(chat, "question", help="answer only this (default: a conversation)")
     chat.add_argument(
         "--model",
         metavar="URL",
@@ -250,7 +261,7 @@ def _parser() -> argparse.ArgumentParser:
 
     emit = command("emit", "events:emit", "Tell plugins and apps that something has happened.")
     emit.add_argument("event", metavar="EVENT", help="what has happened, such as door.open")
-    emit.add_argument("data", nargs="*", metavar="NAME=VALUE", help="facts about it")
+    several(emit, "data", metavar="NAME=VALUE", help="facts about it")
     emit.add_argument("--json", metavar="OBJECT", help="the facts as a JSON object")
     emit.add_argument("--source", metavar="NAME", default="shell", help="who says so")
     emit.add_argument(
@@ -260,7 +271,7 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     events = command("events", "events:events", "Show what has happened.")
-    events.add_argument("names", nargs="*", metavar="EVENT", help="only these, such as lamp.*")
+    several(events, "names", metavar="EVENT", help="only these, such as lamp.*")
     events.add_argument("--follow", "-f", action="store_true", help="wait for more")
     events.add_argument(
         "--limit", "-n", metavar="N", type=int, default=20, help="how many (default: 20)"
@@ -273,9 +284,9 @@ def _parser() -> argparse.ArgumentParser:
     share = command(
         "share", "settings:share", "Share a folder, a database or more, for good.", shares=True
     )
-    share.add_argument(
+    several(
+        share,
         "paths",
-        nargs="*",
         metavar="[NAME=]PATH",
         help="a folder that clients may read, a database, NAME=URL of a web service, or phone "
         "(without any: a list)",
@@ -289,9 +300,9 @@ def _parser() -> argparse.ArgumentParser:
         "Plug in another MCP server, a program, a web service, the phone or a clock.",
     )
     plug.add_argument("name", nargs="?", metavar="NAME", help="what to call it (without: a list)")
-    plug.add_argument(
+    several(
+        plug,
         "settings",
-        nargs="*",
         metavar="NAME=VALUE",
         help="settings, or an address, or the kind of connector if the name does not say it",
     )

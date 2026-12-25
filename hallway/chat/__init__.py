@@ -18,10 +18,17 @@ if TYPE_CHECKING:
     from .agent import Agent as Agent, Step as Step
     from .form import Call as Call
     from .gguf import ModelFile as ModelFile
+    from .kept import Kept as Kept
 
-_EXPORTS = {"Agent": "agent", "Call": "form", "ModelFile": "gguf", "Step": "agent"}
+_EXPORTS = {
+    "Agent": "agent",
+    "Call": "form",
+    "Kept": "kept",
+    "ModelFile": "gguf",
+    "Step": "agent",
+}
 
-__all__ = ["Agent", "Call", "ModelFile", "Step"]
+__all__ = ["Agent", "Call", "Kept", "ModelFile", "Step"]
 
 
 def __getattr__(name: str) -> object:

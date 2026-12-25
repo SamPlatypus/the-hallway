@@ -120,6 +120,30 @@ class Plugging(PlugCase):
         )
         self.assertEqual(self.succeed("call", "backup", "what=it"), "saved it\n")
 
+    def test_a_web_service(self):
+        """That there are requests tells it from another MCP server."""
+        self.run_command(
+            *("plug", "lamp", "http://127.0.0.1:1", "--anyway"),
+            *("requests.switch=PUT /light/{room}/{state}", "headers.Authorization=Bearer x"),
+        )
+        self.assertEqual(
+            self.settings()["lamp"],
+            {
+                "url": "http://127.0.0.1:1",
+                "requests": {"switch": "PUT /light/{room}/{state}"},
+                "headers": {"Authorization": "Bearer x"},
+            },
+        )
+        self.assertIn("lamp_switch", self.succeed("tools"))
+
+    def test_options_in_between(self):
+        self.write_lamp()
+        self.succeed("plug", "--anyway", "lamp", "--log", "error", "address=here", "level=3")
+        self.assertEqual(self.settings(), {"lamp": {"address": "here", "level": 3}})
+        code, _, errors = self.run_command("plug", "lamp", "level=4", "--anywhere", "level=5")
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments: --anywhere", errors)
+
     def test_what_sends_events(self):
         output = self.succeed("plug", "morning", "clock", "at=07:00,19:30", "days=mon-fri")
         self.assertRegex(output, r"sends morning.due\n  next \d{4}-\d\d-\d\d (07:00|19:30)\n")

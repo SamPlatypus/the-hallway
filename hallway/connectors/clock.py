@@ -20,12 +20,11 @@ from typing import Annotated, Any
 from ..device.clock import sleep_until
 from ..errors import ConfigError
 from ..kit.hints import Field
+from ..kit.when import length_of
 from .base import Connector
 
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _AT = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
-_PART = re.compile(r"(\d+(?:\.\d+)?)\s*(hours?|h|minutes?|min|m|seconds?|sec|s)\s*", re.IGNORECASE)
-_UNITS = {"h": 3600.0, "m": 60.0, "s": 1.0}
 _DAY = 24 * 3600
 #: The clock of a phone is corrected by a second now and then. That is not meant
 #: by setting it back.
@@ -138,10 +137,10 @@ class Clock(Connector):
 def seconds_of(given: str | float, name: str) -> float:
     """``30m``, ``1h 30m``, or a number of seconds."""
     if isinstance(given, str):
+        seconds = length_of(given)
+        if seconds is not None:
+            return seconds
         text = given.strip()
-        parts = _PART.findall(text)
-        if parts and not _PART.sub("", text):
-            return sum(float(number) * _UNITS[unit[0].lower()] for number, unit in parts)
         try:
             given = float(text)
         except ValueError:

@@ -23,6 +23,16 @@ _NUMBERS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: 
 _NUMBERS[12] = "d"
 _TEXT, _LIST = 8, 9
 _ARCHITECTURE, _TEMPLATE = "general.architecture", "tokenizer.chat_template"
+#: What says how much memory a conversation needs.
+_MEMORY = (
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.shared_kv_layers",
+    "attention.value_length",
+    "block_count",
+    "embedding_length",
+)
 
 
 class ModelFile:
@@ -42,6 +52,13 @@ class ModelFile:
         self.template = str(facts.get(_TEMPLATE, ""))
         #: For how many tokens there can be room. 0 if it does not say.
         self.context = int(facts.get(f"{self.architecture}.context_length", 0))
+        about = {name: facts.get(f"{self.architecture}.{name}", 0) for name in _MEMORY}
+        heads = about["attention.head_count"]
+        size = about["attention.key_length"] or about["embedding_length"] // (heads or 1)
+        both = size + (about["attention.value_length"] or size)
+        layers = about["block_count"] - about["attention.shared_kv_layers"]
+        #: How many bytes llama.cpp needs at most to remember a token. 0 if it is unknown.
+        self.token_bytes = layers * (about["attention.head_count_kv"] or heads) * both * 2
 
     @property
     def name(self) -> str:
@@ -77,11 +94,11 @@ def _read(fd: int, size: int) -> dict[str, Any]:
             else:
                 form = f"<{_NUMBERS[kind]}" if kind in _NUMBERS else ""
                 if not form:
+                    if _TEMPLATE in found:
+                        break  # what matters came before it
                     raise ValueError(f"{key} has the unknown type {kind}")
                 found[key] = struct.unpack_from(form, data, at)[0]
                 at += struct.calcsize(form)
-            if _TEMPLATE in found and f"{found.get(_ARCHITECTURE)}.context_length" in found:
-                break  # the rest does not matter here
         return found
 
 

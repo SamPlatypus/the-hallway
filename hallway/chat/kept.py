@@ -36,65 +36,65 @@ _HEAD = len(_FORMAT) + 4
 
 
 class Kept:
-    """The files of one server of a language model. ``folder`` is where it keeps them."""
+    """The files of one server of a language model.
+
+    ``folder`` is where it keeps them. That is ``HOME/llama``, the attribute
+    ``llama`` of a :class:`~hallway.home.Home`, after ``hallway llama``. Several
+    conversations can share this object, also if they begin differently.
+    """
 
     def __init__(self, model: LocalModel, folder: str) -> None:
-        self._model = model
+        self.model = model
         self._folder = folder
-        #: What the model can be made to remember at any time.
-        self._beginning = ""
-        #: The request that has used the model last, when it was one of ours.
-        self._task: int | None = None
+        #: How the last conversation began, and the number of its last request. Without
+        #: a number, nobody knows whether others have used the model since.
+        self._last: tuple[str, int | None] = ("", None)
 
     def recall(self, beginning: str) -> bool:
-        """Let the model remember that it has read this. Returns whether it does."""
-        if not self._ask("restore", self._name(beginning)):
-            return False
-        self._beginning = beginning
-        return True
+        """Before a question: let the model remember that it has read this.
+
+        Returns whether it does. If it was the last to hear from us, and as far as
+        anybody knows from nobody else, there is nothing to do.
+        """
+        before, task = self._last
+        known = before == beginning and (task is None or self.model.last_task() == task)
+        known = known or self._ask("restore", self._name(beginning))
+        self._last = (beginning if known else "", None)
+        return known
 
     def keep(self, beginning: str) -> bool:
         """Write down that it has read this, and nothing else. Returns whether that worked."""
         name = self._name(beginning)
         if not self._ask("save", name):
             return False
-        self._beginning = beginning
+        self._last = (beginning, None)
         path = os.path.join(self._folder, name)
         try:
             _shorten(path)
             self._forget_others(name)
         except (OSError, ValueError, struct.error):
-            pass  # it is in another folder, or another format
+            return True  # it is in another folder, or another format
+        # In memory there are still the other states, and llama-server would soon
+        # throw away all of them except for the first, which is in the middle.
+        self._ask("restore", name)
         return True
 
-    def note(self) -> None:
-        """The model has just answered us. From now on, :meth:`recover` notices others."""
-        if self._beginning:
-            self._task = self._model.last_task()
-
-    def recover(self) -> bool:
-        """Before a question: if others have used the model, let it remember the beginning.
-
-        Returns whether that was necessary. Without :meth:`note` since the last time,
-        nobody knows, and the model is left alone.
-        """
-        before, self._task = self._task, None
-        if before is None or self._model.last_task() == before:
-            return False
-        return self.recall(self._beginning)
+    def note(self, beginning: str) -> None:
+        """The model has just answered a conversation that begins like this."""
+        self._last = (beginning, self.model.last_task())
 
     def _name(self, beginning: str) -> str:
         """The same text means something else to another model, or to another version."""
         import hashlib
 
-        about = self._model.about()
+        about = self.model.about()
         facts = "\n".join(str(about.get(name)) for name in ("name", "context", "build"))
         return hashlib.sha256(f"{facts}\n{beginning}".encode()).hexdigest()[:20] + _ENDING
 
     def _ask(self, action: str, name: str) -> bool:
         path = f"/slots/0?action={action}"
         try:
-            answer = self._model.post(path, {"filename": name}, _SECONDS)
+            answer = self.model.post(path, {"filename": name}, _SECONDS)
         except ToolError:
             return False  # there is no such file, or no folder for them
         return bool(answer.get("n_restored") or answer.get("n_saved"))

@@ -20,7 +20,8 @@ class Flow:
     word and begins a new line if it does not fit. Models also like Markdown, of
     which bold text, headings and lists are shown as such.
 
-    Without a ``width`` everything is written as it is, for files and programs.
+    Without a ``width`` everything is written as it is, for files and programs. Only
+    at the end there is always a new line, as in every file with text.
     """
 
     def __init__(self, stream: IO[str], width: int | None = None, *, styles: bool = True) -> None:
@@ -39,6 +40,8 @@ class Flow:
         if self._width is None:
             self._stream.write(text)
             self._stream.flush()
+            if text:
+                self._column = 0 if text.endswith("\n") else 1
             return
         for piece in _PIECES.split(text):
             if piece == "\n":
@@ -51,13 +54,17 @@ class Flow:
                 self._word += piece
         self._stream.flush()
 
+    def pause(self) -> None:
+        """Something else is shown in between, and begins on a new line."""
+        if self._width is not None:
+            self.finish()
+
     def finish(self) -> None:
         """The text is complete. The next thing begins on a new line."""
-        if self._width is not None:
-            self._end_word()
-            if self._column:
-                self._end_line()
-            self._in_code = False
+        self._end_word()
+        if self._column:
+            self._end_line()
+        self._in_code = False
         self._stream.flush()
 
     def _end_line(self) -> None:

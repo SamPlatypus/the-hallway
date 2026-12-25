@@ -17,7 +17,7 @@ from hallway.chat.attach import attach
 from hallway.chat.form import Call, write_call
 from hallway.cli.flow import Flow
 from hallway.errors import ToolError
-from tests.support import ROOT, wait_until
+from tests.support import ROOT, pretend_programs, wait_until
 from tests.test_03_cli import CommandCase
 from tests.test_07_chat import AgentCase
 
@@ -91,8 +91,18 @@ class Flows(unittest.TestCase):
         flow = Flow(output)
         text = "**A long line** " * 20 + "\n* x"
         flow.write(text)
-        flow.finish()
+        flow.pause()  # A program does not see what else there is in the terminal.
         self.assertEqual(output.getvalue(), text)
+        flow.finish()
+        flow.finish()
+        self.assertEqual(output.getvalue(), text + "\n")
+        for text in ("", "One line\n"):
+            with self.subTest(text):
+                output = io.StringIO()
+                flow = Flow(output)
+                flow.write(text)
+                flow.finish()
+                self.assertEqual(output.getvalue(), text)
 
 
 class Attachments(AgentCase):
@@ -199,7 +209,9 @@ class Questions(ChatCase):
 
     def test_answers(self):
         fake = self.model("Hello **there**")
-        self.assertEqual(self.succeed("chat", "Hi", "you", "--model", fake.url), "Hello **there**")
+        self.assertEqual(
+            self.succeed("chat", "Hi", "you", "--model", fake.url), "Hello **there**\n"
+        )
         self.assertRegex(fake.asked()[0], r"Hi you$")
         self.succeed("config", "model", fake.url)
         self.succeed("config", "chat.system", "You are a pirate.")
@@ -215,9 +227,21 @@ class Questions(ChatCase):
         self.succeed("chat", "--model", fake.url, stdin="What is up?")
         self.assertTrue(fake.asked()[1].endswith("\n\nWhat is up?"))
 
+    def test_only_the_answer(self):
+        """A program that reads it gets nothing else, not even signs for a terminal."""
+        pretend_programs(
+            self,
+            termux_dialog='echo \'{"code": 0, "text": "how late is it"}\'',
+            termux_tts_speak="cat > /dev/null",
+        )
+        fake = self.model("Noon")
+        found = self.run_command("chat", "--voice", "--once", "--model", fake.url)
+        self.assertEqual(found, (0, "Noon\n", "> how late is it\n"))
+        self.assertTrue(fake.asked()[0].endswith("how late is it"))
+
     def test_uses_tools(self):
         fake = self.model(call("battery"), "63 percent")
-        self.assertEqual(self.succeed("chat", "Battery?", "--model", fake.url), "63 percent")
+        self.assertEqual(self.succeed("chat", "Battery?", "--model", fake.url), "63 percent\n")
         self.assertIn("63 %", fake.asked()[-1])
         fake.answers = ["Fine"]
         self.succeed("chat", "Hi", "--model", fake.url, "--only", "battery")

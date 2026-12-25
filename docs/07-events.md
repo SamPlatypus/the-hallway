@@ -159,8 +159,9 @@ A server that waited for events did not wake up once in 8 seconds.
 
 * The last 1000 events are kept (`events.keep`). A handler that was away for longer misses what
   was removed.
-* A handler cannot ask the user something, because no client is waiting for it. It can show a
-  notification with a tool of the [phone connector](07-connectors.md).
+* No client is waiting for a handler. So when it asks something with `ctx.ask` or `ctx.confirm`,
+  the question appears as a notification on the phone. If nobody answers within a minute, that
+  counts as a no. Without the package `termux-api`, a handler cannot ask at all.
 * Apps outside of Termux need HTTP, or something that starts a program in Termux, such as
   Termux:Tasker. They cannot open the file.
 * Whether Android reports changes of the file at once also while the phone sleeps has not been
