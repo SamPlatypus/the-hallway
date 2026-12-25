@@ -30,7 +30,8 @@ _PROBLEMS = {
     "ERROR_INSUFFICIENT_PERMISSIONS": "Allow the app Termux:API to use the microphone first.",
 }
 _END_OF_SENTENCE = re.compile(r"(?<=[.!?:;])\s+|\n+")
-_SIGNS = re.compile(r"[*_`#|]+")
+#: Marks of Markdown: a list, where a link leads to, and everything else.
+_SIGNS = re.compile(r"^[ \t]*[-+][ \t]+(?:\[ \][ \t]*)?|\]\([^()\s]*\)|[*_`#|\[\]]+", re.MULTILINE)
 
 
 def is_possible() -> bool:

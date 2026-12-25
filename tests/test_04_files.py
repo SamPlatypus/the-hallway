@@ -309,6 +309,11 @@ class WithTools(FilesCase):
         for name in ("notes/.git/config", "/etc/passwd", "../outside.txt", "lost.txt"):
             with self.subTest(name), self.assertRaises(ToolError):
                 files_.locate(name)
+        for name in ("notes/shopping list.md", path):
+            self.assertEqual(files_.locate(name, exact=True), path)
+        for name in ("notes/shopping list", "work/shopping list.md", "Read notes/shopping list.md"):
+            with self.subTest(name), self.assertRaises(ToolError):
+                files_.locate(name, exact=True)
 
     def test_a_long_file(self):
         self.write("Work/big.log", "".join(f"line {n}\n" for n in range(1, 5001)))

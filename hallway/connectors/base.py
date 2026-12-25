@@ -204,16 +204,17 @@ class Connector:
         if self._plug is not None:
             self._plug.lost(problem)
 
-    def shared_file(self, name: str) -> str:
+    def shared_file(self, name: str, *, exact: bool = False) -> str:
         """The full path of a file that the server shares, such as ``notes/todo.md``.
 
-        That is how a model gets to use files, but no others. Raises
-        :class:`~hallway.NotFound`.
+        That is how a model gets to use files, but no others. If there is only one
+        file with this name, its folder and its ending may be missing or wrong,
+        unless the name has to be ``exact``. Raises :class:`~hallway.NotFound`.
         """
         locate = self._plug.manager.resources.locate if self._plug is not None else None
         if locate is None:
             raise NotFound(f"There is no {name}. This server does not share any files.")
-        return locate(name)
+        return locate(name, exact=exact)
 
     def wait(self, seconds: float | None = None) -> bool:
         """Pause in :meth:`watch`. Returns True if it is time to stop::

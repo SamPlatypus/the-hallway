@@ -58,7 +58,7 @@ class Resources:
         #: Knows the addresses of shared files. See :meth:`address`.
         self.short_names: Callable[[str], str] | None = None
         #: Finds the full path of a file that is shared, by the name that a model uses.
-        self.locate: Callable[[str], str] | None = None
+        self.locate: Callable[..., str] | None = None
         #: Asked for addresses that are not in any list, such as those that the tools
         #: of another server mention. Returns None for what it does not know either.
         self.unlisted: Callable[[str], Entry | None] | None = None

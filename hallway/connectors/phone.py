@@ -17,7 +17,7 @@ import time
 from typing import Annotated, Any, Literal
 
 from ..device import apps, facts, termux, voice
-from ..errors import ConfigError, ToolError
+from ..errors import ConfigError, NotFound, ToolError
 from ..kit.context import Context
 from ..kit.hints import Field
 from ..kit.inline import request_of
@@ -48,8 +48,14 @@ _LANGUAGE = re.compile(r"([a-z]{2,3})(?:[-_]([a-z]{2}))?", re.IGNORECASE)
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 #: Addresses that lead into the phone instead of to an app.
 _CLOSED = ("file:", "content:", "intent:", "android-app:", "javascript:", "data:")
+#: An address with a space where the name of a computer is.
+_NO_HOST = re.compile(r"[a-z][a-z0-9+.-]*://[^/?#]*\s", re.IGNORECASE)
+#: What looks like the name of a file, such as ``notes/shopping list.md``.
+_FILE_NAME = re.compile(r"[^\s/:][^\n:]{0,200}\.\w{1,8}")
 #: Texts can be longer, but then nobody listens any more.
 _MAX_SPOKEN = 5_000
+#: Android refuses to pass on much more than this.
+_MAX_COPIED = 100_000
 _DAY = 24 * 3600
 #: Taking a photo: the camera has to start, to focus and to save.
 _PHOTO_SECONDS = 30.0
@@ -111,15 +117,22 @@ class Phone(Connector):
         return "The phone shows it."
 
     @tool(**_HARMLESS)
-    def speak(self, text: Annotated[str, Field("What to say")], ctx: Context) -> str:
+    def speak(
+        self,
+        ctx: Context,
+        text: Annotated[str, Field("What to say, or the name of a shared file to read it aloud")],
+    ) -> str:
         """Says something aloud."""
+        file = self._file_in(text)
+        if file:
+            text = _read(file, text, _MAX_SPOKEN)
         words = voice.speakable(text)[:_MAX_SPOKEN]
         if not words:
             raise ToolError("There is nothing to say.")
         cancel = request_of(ctx).cancel
         seconds = 30 + len(words) / 6
         termux.do("termux-tts-speak", *self._language, text=words, seconds=seconds, cancel=cancel)
-        return "The phone has said it."
+        return "The phone has read it aloud." if file else "The phone has said it."
 
     @tool(**_HARMLESS)
     def flashlight(self, on: Annotated[bool, Field("true for on, false for off")]) -> str:
@@ -152,10 +165,13 @@ class Phone(Connector):
         return f"The alarm rings {day} at {hour:02}:{minute:02}{about}."
 
     @tool(**_HARMLESS)
-    def copy(self, text: str) -> str:
+    def copy(
+        self, text: Annotated[str, Field("The text, or the name of a shared file to copy its text")]
+    ) -> str:
         """Copies a text, so that the user can paste it into any app."""
-        termux.do("termux-clipboard-set", text=text)
-        return "It is in the clipboard."
+        file = self._file_in(text)
+        termux.do("termux-clipboard-set", text=_read(file, text, _MAX_COPIED) if file else text)
+        return "The text of the file is in the clipboard." if file else "It is in the clipboard."
 
     @tool(name="open", destructive=False, open_world=True)
     def open_it(
@@ -171,9 +187,11 @@ class Phone(Connector):
         if what.lower().startswith("www."):
             what = f"https://{what}"
         if _SCHEME.match(what) and not self._means_file(what):
-            if what.lower().startswith(_CLOSED) or any(ord(sign) <= 32 for sign in what):
+            is_odd = not what.isprintable() or _NO_HOST.match(what)
+            if is_odd or what.lower().startswith(_CLOSED):
                 raise ToolError(f"{what} cannot be opened.")
-            apps.open_url(what, cancel)
+            # Models write the name of a place as people do.
+            apps.open_url(what.replace(" ", "%20"), cancel)
             return f"The phone opens {what}"
         from ..device.paths import shorten
 
@@ -191,9 +209,11 @@ class Phone(Connector):
         """Shows the apps that can take a text or a file. The user picks one and sends it."""
         if bool(text) == bool(file):
             raise ToolError("Give either a text or a file.")
+        path = self.shared_file(file) if file else self._file_in(text)
         arguments = ["-a", "send"]
-        if file:
-            arguments.append(self.shared_file(file))
+        if path:
+            arguments.append(path)
+            text = ""
         cancel = request_of(ctx).cancel
         termux.do("termux-share", *arguments, text=text or None, seconds=20, cancel=cancel)
         return "The phone shows where it can go. The user decides."
@@ -286,6 +306,22 @@ class Phone(Connector):
             return _NO
         termux.do("termux-telephony-call", number, seconds=20)
         return f"The phone calls {number}."
+
+    def _file_in(self, text: str) -> str:
+        """The path of a shared file if the text is only its name, otherwise nothing.
+
+        A small model that shall copy a file or read it aloud often gives its name.
+        That is even better: it need not read the file and write all of it again,
+        which takes long and leads to mistakes.
+        """
+        if _FILE_NAME.fullmatch(text.strip()):
+            try:
+                path = self.shared_file(text.strip(), exact=True)
+            except NotFound:
+                return ""
+            if os.path.isfile(path):
+                return path
+        return ""
 
     def _means_file(self, text: str) -> bool:
         from ..device.paths import is_from_app, is_place
@@ -407,6 +443,20 @@ _LOOKS: dict[str, Callable[[Phone], _Look]] = {
 def _argument(text: str, otherwise: str = "Hallway") -> str:
     """The app takes a backslash at the end for one that belongs to the quotation mark."""
     return " ".join(text.split()).rstrip("\\ ") or otherwise
+
+
+def _read(path: str, name: str, limit: int) -> str:
+    """The text of a file, unless that is more than ``limit`` bytes."""
+    from ..resources.files import explain, read_lines
+
+    try:
+        with open(path, "rb") as file:
+            part = read_lines(file, name, 1, None, limit)
+    except OSError as exc:
+        raise explain(exc, name) from None
+    if part.is_cut or part.following is not None:
+        raise ToolError(f"{name} is too long for this. Read it, and then use a part of it.")
+    return part.text
 
 
 def _new_file(folder: str, name: str, ending: str) -> str:

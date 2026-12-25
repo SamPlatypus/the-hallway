@@ -86,6 +86,18 @@ class Flows(unittest.TestCase):
     def test_wide_letters(self):
         self.assertEqual(self.flow("你好你好 你好你好 你好", 20), "你好你好 你好你好\n你好\n")
 
+    def test_something_in_between(self):
+        """It has a line of its own, without empty lines around it."""
+        output = io.StringIO()
+        flow = Flow(output, 20, styles=False)
+        flow.write("Let me see.")
+        flow.pause()
+        output.write("-> look()\n")
+        for piece in ("\n\n", "It is", " here.\n", "\nReally."):
+            flow.write(piece)
+        flow.finish()
+        self.assertEqual(output.getvalue(), "Let me see.\n-> look()\nIt is here.\n\nReally.\n")
+
     def test_files_get_everything_as_it_is(self):
         output = io.StringIO()
         flow = Flow(output)
@@ -384,6 +396,23 @@ class Conversations(ChatCase):
         screen.wait_for("> ")
         screen.type("/exit\n")
         self.assertEqual(screen.process.wait(10), 0)
+
+    def test_files(self):
+        folder = self.tempdir()
+        for name in ("todo.md", "shopping.md"):
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
+                file.write("milk\n")
+        self.succeed("share", f"notes={folder}")
+        screen = self.screen("--model", self.model("Yes").url)
+        screen.wait_for("> ")
+        for line, answer in (
+            ("/files\n", "notes/shopping.md\nnotes/todo.md\n"),
+            ("/files TO\n", "notes/todo.md\n"),
+            ("/files milk\n", "No file has milk in its name."),
+        ):
+            screen.type(line)
+            screen.wait_for(answer)
+            screen.wait_for("> ")
 
     def test_questions_to_the_user(self):
         fake = self.model("ready", call("lamp", on=True), "Done one.")

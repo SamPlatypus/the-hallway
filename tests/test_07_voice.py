@@ -46,6 +46,15 @@ class Voices(ServerCase):
         speaker.finish()
         self.assertEqual(self.spoken()[2:], ["red ones", "the end"])
 
+    def test_signs_that_nobody_wants_to_hear(self):
+        for text, spoken in (
+            ("## To *do*\n- [ ] call\n- [x] `water`", "To do\ncall\nx water"),
+            ("[The page](https://example.com/a?b=1) says -5 or a - b", "The page says -5 or a - b"),
+            ("---", ""),
+        ):
+            with self.subTest(text):
+                self.assertEqual(voice.speakable(text), spoken)
+
     def test_silence(self):
         pretend_programs(self, termux_tts_speak="sleep 30")
         speaker = voice.Speaker()

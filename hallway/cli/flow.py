@@ -35,6 +35,7 @@ class Flow:
         self._in_code = False
         self._bold = False
         self._heading = False
+        self._is_paused = False
 
     def write(self, text: str) -> None:
         if self._width is None:
@@ -44,6 +45,8 @@ class Flow:
                 self._column = 0 if text.endswith("\n") else 1
             return
         for piece in _PIECES.split(text):
+            if piece == "\n" and self._is_paused and not self._word:
+                continue  # what was shown in between separates the paragraphs already
             if piece == "\n":
                 self._end_word()
                 self._end_line()
@@ -58,6 +61,7 @@ class Flow:
         """Something else is shown in between, and begins on a new line."""
         if self._width is not None:
             self.finish()
+            self._is_paused = True
 
     def finish(self) -> None:
         """The text is complete. The next thing begins on a new line."""
@@ -79,6 +83,7 @@ class Flow:
         word, self._word = self._word, ""
         if not word:
             return
+        self._is_paused = False
         assert self._width is not None
         if word.startswith("```") and not self._column:
             self._in_code = not self._in_code

@@ -97,10 +97,16 @@ class Files:
         folder, inside = self.find(path)
         return from_path(os.path.join(folder.path, inside) if inside else folder.path)
 
-    def locate(self, name: str) -> str:
-        """The full path of a shared file, for a program that has to open it."""
-        folder, path = self._find_file(name)
-        return folder.locate(path)
+    def locate(self, name: str, *, exact: bool = False) -> str:
+        """The full path of a shared file, for a program that has to open it.
+
+        With ``exact``, nobody looks for a file with a similar name.
+        """
+        folder, path = self.find(name) if exact else self._find_file(name)
+        full = folder.locate(path)
+        if exact and not os.path.exists(full):
+            raise NotFound(f"There is no {folder.label(full)}")
+        return full
 
     def _names(self, between: str = ", ") -> str:
         return between.join(folder.name for folder in self.folders)

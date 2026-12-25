@@ -366,7 +366,7 @@ $ hallway events
 | `self.wait(60)` | Pauses in `watch()`. It is true when it is time to stop |
 | `self.lost("…")` | The connection is broken |
 | `self.data_dir`, `self.notes` | A folder for files, and small facts to remember |
-| `self.shared_file(name)` | The path of a file that a model may use |
+| `self.shared_file(name)` | The path of a file that a model may use. With `exact=True`, similar names do not count |
 | `self.log` | Appears in `hallway logs` |
 
 Any of these methods can be `async`. They all share one event loop, so a tool can use what

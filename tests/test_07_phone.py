@@ -592,6 +592,8 @@ class Phone(PhoneCase):
                 self.text(client, "phone_open", what=what), f"The phone opens {address or what}"
             )
             self.assertIn(f"action.VIEW -d {address or what}", self.calls()[0])
+        self.text(client, "phone_open", what="geo:0,0?q=Central Station")
+        self.assertIn("-d geo:0,0?q=Central%20Station", self.calls()[0])
         for name in ("todo.md", "notes/todo.md"):
             self.assertIn("todo.md", self.text(client, "phone_open", what=name))
             self.assertEqual(self.calls(), [f"termux-open {os.path.realpath(self.notes)}/todo.md"])
@@ -603,11 +605,41 @@ class Phone(PhoneCase):
             "intent://x#Intent;end",
             "javascript:alert(1)",
             "https://a b",
+            "geo:0,0?q=Ro\nme",
             "/etc/passwd",
         ):
             with self.subTest(what):
                 self.complaint(client, "phone_open", what=what)
                 self.assertEqual(self.calls(), [])
+
+    def test_the_name_of_a_file_stands_for_its_text(self):
+        """Small models write that, and otherwise the user would only hear a file name."""
+        client = self.ask(self.plugged())
+        path = os.path.join(self.notes, "to do.md")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("# To do\n- [ ] call **Ada**\n")
+        for name in ("notes/to do.md", "to do.md", " notes/to do.md\n"):
+            with self.subTest(name):
+                self.assertIn("text of the file", self.text(client, "phone_copy", text=name))
+                self.assertEqual(
+                    "\n".join(self.calls()), "termux-clipboard-set : # To do\n- [ ] call **Ada**"
+                )
+                self.assertIn("read it aloud", self.text(client, "phone_speak", text=name))
+                self.assertEqual("\n".join(self.calls()), "termux-tts-speak : To do\ncall Ada")
+                self.text(client, "phone_share", text=name)
+                self.assertIn(f"termux-share -a send {os.path.realpath(path)}", self.calls()[0])
+        for text in ("Read notes/to do.md", "example.com", "Hello.", "notes/none.md", "notes"):
+            with self.subTest(text):
+                self.assertIn("It is in", self.text(client, "phone_copy", text=text))
+                self.assertEqual(self.calls(), [f"termux-clipboard-set : {text}"])
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("All work and no play\n" * 5000)
+        for name in ("phone_copy", "phone_speak"):
+            self.assertIn("is too long", self.complaint(client, name, text="to do.md"))
+        with open(path, "wb") as file:
+            file.write(b"\0\1\2" * 100)
+        self.assertIn("is not a text", self.complaint(client, "phone_copy", text="to do.md"))
+        self.assertEqual(self.calls(), [])
 
     def test_a_photo(self):
         folder = os.path.join(self.tempdir(), "new", "photos")

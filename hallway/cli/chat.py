@@ -367,8 +367,12 @@ class _Talk:
             print(f"{styled(each['name'], 'bold')}  {styled(about, 'dim')}")
 
     def _do_files(self, search: str) -> None:
-        found = [name for name in names(self._agent.client) if search.lower() in name.lower()]
-        print("\n".join(found) or "There are none. Share a folder with: hallway share FOLDER")
+        known = names(self._agent.client)
+        found = [name for name in known if search.lower() in name.lower()]
+        if known and not found:
+            print(f"No file has {search} in its name. The model can look into them: just ask.")
+        else:
+            print("\n".join(found) or "There are none. Share a folder with: hallway share FOLDER")
 
     def _do_clear(self, _: str) -> None:
         self._agent.messages.clear()
