@@ -123,7 +123,7 @@ class Everywhere(DoctorCase):
         self.examine(1)
         self.assertFinds("fix", "cannot be used: ")
         self.assertEqual(
-            [each["text"] for each in self.found if each["text"] == "Skipped"], ["Skipped"] * 3
+            [each["text"] for each in self.found if each["text"] == "Skipped"], ["Skipped"] * 4
         )
 
     def test_a_home_that_others_can_read(self):

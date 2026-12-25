@@ -1,0 +1,127 @@
+{#- Gemma 3 with tools, for: llama-server --chat-template-file
+    The template inside the model leaves tools out without a word. This one does the
+    same for everything else, and writes about tools what hallway/chat/form.py does. -#}
+{%- macro type_of(schema) -%}
+    {%- if schema.const is defined -%}
+        Literal[{{ schema.const | tojson }}]
+    {%- elif schema.enum -%}
+        Literal[
+        {%- for value in schema.enum -%}
+            {{ value | tojson }}{{ ', ' if not loop.last }}
+        {%- endfor -%}
+        ]
+    {%- elif schema.anyOf or schema.oneOf -%}
+        {%- for choice in (schema.anyOf or schema.oneOf) -%}
+            {{ type_of(choice) }}{{ ' | ' if not loop.last }}
+        {%- endfor -%}
+    {%- elif schema.type == 'array' and schema['items'] -%}
+        list[{{ type_of(schema['items']) }}]
+    {%- elif schema.type is string -%}
+        {{ {'string': 'str', 'integer': 'int', 'number': 'float', 'boolean': 'bool', 'null': 'None', 'array': 'list', 'object': 'dict'}[schema.type] }}
+    {%- else -%}
+        Any
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro value_of(value) -%}
+    {%- if value is none or value is undefined -%}
+        None
+    {%- elif value is boolean -%}
+        {{ 'True' if value else 'False' }}
+    {%- else -%}
+        {{ value | tojson }}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro indented(text) -%}
+    {{ text | trim | replace('\n', '\n    ') }}
+{%- endmacro -%}
+{%- macro describe(function) -%}
+    {%- set parameters = function.parameters or {} -%}
+    {%- set properties = parameters.properties or {} -%}
+    {%- set required = parameters.required or [] -%}
+    {{ 'def ' + function.name + '(' }}
+    {%- for name, schema in properties | items -%}
+        {{ name + ': ' + type_of(schema) }}
+        {%- if name not in required -%}
+            {{ ' = ' + value_of(schema.default) }}
+        {%- endif -%}
+        {{ ', ' if not loop.last }}
+    {%- endfor -%}
+    {{ '):\n    """' + indented(function.description or '') }}
+    {%- for name, schema in properties | items -%}
+        {%- if schema.description -%}
+            {{ '\n    ' + name + ': ' + indented(schema.description) }}
+        {%- endif -%}
+    {%- endfor -%}
+    {{ '"""\n' }}
+{%- endmacro -%}
+{%- macro text_of(message) -%}
+    {%- if message.content is string -%}
+        {{ message.content | trim }}
+    {%- elif message.content -%}
+        {%- for piece in message.content -%}
+            {%- if piece.type == 'image' -%}
+                {{ '<start_of_image>' }}
+            {%- elif piece.type == 'text' -%}
+                {{ piece.text | trim }}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro introduce_tools() -%}
+    {{ 'You can use these tools:\n```python\n' }}
+    {%- for tool in tools -%}
+        {{ describe(tool.function) }}
+    {%- endfor -%}
+    {{ '```\nTo use a tool, write nothing but the call, like this:\n```tool_call\n{"name": "calculate", "arguments": {"expression": "2 + 3"}}\n```\nYou then get its result, and can answer or use another tool.' }}
+{%- endmacro -%}
+{%- set rules = 'Rules:\n- Small talk, general knowledge, translations and texts: answer directly, without a tool.\n- Questions about the user\'s own files, notes, data and phone, the current time or a calculation: use the tool that fits. Never guess such things.\n- If you do not know in which file something is, look for it with a tool. Do not ask the user for a path.\n- After the result has arrived, answer the question with it in one or two sentences.' -%}
+{%- if messages and messages[0].role in ['system', 'developer'] -%}
+    {%- set opening = text_of(messages[0]) -%}
+    {%- set others = messages[1:] -%}
+{%- else -%}
+    {%- set opening = '' -%}
+    {%- set others = messages -%}
+{%- endif -%}
+{#- Whose turn it is, and what still has to be said before the first question. -#}
+{%- set state = namespace(role='', first=opening + '\n\n' if opening else '') -%}
+{{ bos_token }}
+{%- if tools -%}
+    {#- The tools have a turn of their own, so that the model need not read them again
+        in the next conversation: llama-server can go back to the end of a turn. The
+        rules come here and before the question, because so the model followed them best. -#}
+    {{ '<start_of_turn>user\n' + (opening + '\n' if opening else '') + introduce_tools() + '\n' + rules }}
+    {{- '<end_of_turn>\n<start_of_turn>model\nOK.' }}
+    {%- set state.role = 'model' -%}
+    {%- set state.first = rules + '\n\n' -%}
+{%- endif -%}
+{%- for message in others -%}
+    {%- set role = 'model' if message.role == 'assistant' else 'user' -%}
+    {%- if role == state.role -%}
+        {{ '\n\n' }}
+    {%- else -%}
+        {{ '<end_of_turn>\n' if state.role }}
+        {{- '<start_of_turn>' + role + '\n' }}
+        {%- set state.role = role -%}
+    {%- endif -%}
+    {%- if message.role == 'user' -%}
+        {{ state.first }}
+        {%- set state.first = '' -%}
+    {%- endif -%}
+    {%- if message.role == 'tool' -%}
+        {{ '```tool_output\n' + text_of(message) + '\n```' }}
+    {%- else -%}
+        {%- set text = text_of(message) -%}
+        {{ text }}
+        {#- One call at a time. If llama-server saw more here, it would allow several in one
+            answer, and Gemma 3 then writes one after the other without an end. -#}
+        {%- for call in (message.tool_calls or [])[:1] -%}
+            {%- set arguments = call.function.arguments -%}
+            {{ '\n' if text }}
+            {{- '```tool_call\n{"name": "' + call.function.name + '", "arguments": ' + (arguments if arguments is string else arguments | tojson) + '}\n```' }}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endfor -%}
+{{ '<end_of_turn>\n' if state.role }}
+{%- if add_generation_prompt -%}
+    {{ '<start_of_turn>model\n' }}
+{%- endif -%}

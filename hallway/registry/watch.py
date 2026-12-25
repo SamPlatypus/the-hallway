@@ -39,9 +39,16 @@ class Watcher:
     before. When it polls, it cannot tell, and calls every time.
     """
 
-    def __init__(self, reactor: Reactor, callback: Callable[[], object]) -> None:
+    def __init__(
+        self,
+        reactor: Reactor,
+        callback: Callable[[], object],
+        *,
+        settle_seconds: float = SETTLE_SECONDS,
+    ) -> None:
         self._reactor = reactor
         self._callback = callback
+        self._settle_seconds = settle_seconds
         self._directories: Callable[[], list[str]] = list
         self._libc: Any = None
         self._fd = -1
@@ -133,7 +140,7 @@ class Watcher:
             pass
         if self._timer is not None:
             self._timer.cancel()
-        self._timer = self._reactor.later(SETTLE_SECONDS, self._settled)
+        self._timer = self._reactor.later(self._settle_seconds, self._settled)
 
     def _settled(self) -> None:
         self._timer = None

@@ -42,24 +42,34 @@ class LocalService:
     def origin(self) -> str:
         return f"{self.scheme}://{self.host}:{self.port}"
 
-    def connect(self, seconds: float) -> http.client.HTTPConnection:
-        """Prepare a connection to a local address. Raises :class:`ToolError`."""
-        import http.client
+    def address(self) -> str | None:
+        """The local address that the name of the host stands for.
+
+        None if nobody knows the name right now, maybe because the phone is somewhere
+        else. Raises :class:`ToolError` if it is in the internet.
+        """
         import ipaddress
 
         try:
             found = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ToolError(f"{self.name}: there is no host {self.host}") from exc
+        except OSError:
+            return None
         for *_, address in found:
             if not ipaddress.ip_address(str(address[0]).partition("%")[0]).is_global:
-                break
-        else:
-            raise ToolError(f"{self.host} is in the internet. Only local services can be used.")
+                return str(address[0])
+        raise ToolError(f"{self.host} is in the internet. Only local services can be used.")
+
+    def connect(self, seconds: float) -> http.client.HTTPConnection:
+        """Prepare a connection to a local address. Raises :class:`ToolError`."""
+        import http.client
+
+        address = self.address()
+        if address is None:
+            raise ToolError(f"{self.name}: there is no host {self.host}")
         kind = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
         connection = kind(self.host, self.port, timeout=seconds)
         # Otherwise the name would be looked up again, maybe with another result.
-        chosen = str(address[0]), self.port
+        chosen = address, self.port
         connection._create_connection = (  # type: ignore[attr-defined]
             lambda _, *options, **more: socket.create_connection(chosen, *options, **more)
         )

@@ -12,9 +12,10 @@ import time
 
 #: Tells the program that replaces this one that it has the lock already.
 _VARIABLE = "HALLWAY_LOCK_FD"
-#: Others that only want to know may hold the lock for a moment.
 _ATTEMPTS = 10
 _PAUSE = 0.02
+#: How long to try again while others keep asking who has the lock.
+_PATIENCE_SECONDS = 5.0
 
 
 class Lock:
@@ -62,13 +63,21 @@ class Lock:
 
 
 def _take(fd: int) -> bool:
-    for attempt in range(_ATTEMPTS):
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            if attempt < _ATTEMPTS - 1:
-                time.sleep(_PAUSE)
+    """Whoever has the lock has it alone. Those who only ask can hold it together."""
+    deadline = time.monotonic() + _PATIENCE_SECONDS
+    while time.monotonic() < deadline:
+        for kind in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+            try:
+                fcntl.flock(fd, kind | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            if kind == fcntl.LOCK_EX:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            break  # somebody is asking, which takes only a moment
+        else:
+            return False
+        time.sleep(_PAUSE / 10)
     return False
 
 

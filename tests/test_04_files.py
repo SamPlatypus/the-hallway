@@ -281,6 +281,35 @@ class WithTools(FilesCase):
         self.write("Work/a.pdf", b"%PDF")
         self.assertIn("is not a text (application/pdf", self.call("read_file", path="a.pdf"))
 
+    def test_another_ending(self):
+        """A small model rather asks its user than tries again. So there is no need to."""
+        self.assertEqual(
+            self.call("read_file", path="notes/shopping list.txt"),
+            "[notes/shopping list.md]\n# Shop\nmilk\nbread\n",
+        )
+        self.assertEqual(
+            self.call("read_file", path="todo.md"),
+            "[work/todo.txt]\nCall the dentist about the bill\n",
+        )
+        # If there are several, or the name exists somewhere, it is not that clear.
+        self.write("notes/todo.org", "x")
+        self.assertRegex(
+            self.call("read_file", path="todo.md"), r"Did you mean \S+/todo\.\w+ or \S+/todo\.\w+\?"
+        )
+        self.write("Work/lists/todo.md", "exactly this")
+        self.assertIn("exactly this", self.call("read_file", path="notes/todo.md"))
+
+    def test_where_a_file_is(self):
+        """For a program that opens it itself."""
+        files_ = self.app.share._files
+        path = os.path.join(self.notes, "shopping list.md")
+        for name in ("notes/shopping list.md", "shopping list", "Shopping List.txt", path):
+            with self.subTest(name):
+                self.assertEqual(files_.locate(name), path)
+        for name in ("notes/.git/config", "/etc/passwd", "../outside.txt", "lost.txt"):
+            with self.subTest(name), self.assertRaises(ToolError):
+                files_.locate(name)
+
     def test_a_long_file(self):
         self.write("Work/big.log", "".join(f"line {n}\n" for n in range(1, 5001)))
         text = self.call("read_file", path="work/big.log")
@@ -304,8 +333,71 @@ class WithTools(FilesCase):
         self.assertEqual(self.call("search_files", text="zebra"), "No file contains zebra.")
         self.assertIn("ERROR", self.call("search_files", text=" ?! "))
         self.assertNotIn("config", self.call("search_files", text="secret"))
-        self.write("Work/long.txt", "a " * 500 + "needle " + "b " * 500)
+        self.write("Work/long.txt", "a " * 1000 + "needle " + "b " * 1000)
         self.assertRegex(self.call("search_files", text="needle"), r"1: ….* needle .*…$")
+
+    def test_a_single_short_file_is_shown_at_once(self):
+        """A small model would not think of reading it."""
+        found = self.call("search_files", text="bread")
+        self.assertRegex(
+            found,
+            r"^notes/shopping list\.md  \(\d{4}-\d\d-\d\d\)\nAll of its text:\n# Shop\nmilk\nbread$",
+        )
+        # The lines are still what a prompt or another tool gets.
+        reply = self.client_.call_tool("search_files", {"text": "bread"})
+        self.assertNotIn("structuredContent", reply)
+        self.write("Work/more.txt", "bread again")
+        self.assertNotIn("All of its text", self.call("search_files", text="bread"))
+
+    def test_words_with_hyphens(self):
+        self.write("Work/net.md", "The Wi-Fi password is 1234\n\nnothing else")
+        for text in ("wifi", "wi-fi", "WiFi password"):
+            with self.subTest(text):
+                self.assertIn("work/net.md", self.call("search_files", text=text))
+        for name, text in (
+            ("todo", "to-do"),
+            ("to do", "todo"),
+            ("shopping_list", "shopping-list"),
+        ):
+            with self.subTest(name, text=text):
+                self.write(f"Work/{name}.txt", "x")
+                self.assertIn(f"work/{name}.txt", self.call("search_files", text=text))
+
+    def test_files_that_do_not_exist(self):
+        """Whatever is close to the name is suggested, or else all that there is."""
+        for path, hint in (
+            ("trip to dentist.txt", "Did you mean notes/dentist.md?"),
+            ("the shop list.txt", "Did you mean notes/shopping list.md?"),
+            ("calendar.txt", "There are only: notes/dentist.md, notes/lists/übung.txt"),
+        ):
+            with self.subTest(path):
+                self.assertIn(hint, self.call("read_file", path=path))
+        for number in range(12):
+            self.write(f"Work/{number}.txt", "x")
+        found = self.call("read_file", path="calendar.txt")
+        self.assertTrue(found.endswith("notes or work. Use search_files to find it"), found)
+
+    def test_a_file_where_a_folder_belongs(self):
+        """Models mix them up, but it is clear what they want."""
+        self.assertEqual(
+            self.call("list_files", folder="work/todo.txt"), "Call the dentist about the bill\n"
+        )
+
+    def test_room_for_results(self):
+        """A chat tells how much the model can still read."""
+        self.write("Work/big.log", "".join(f"line {n}\n" for n in range(1, 5001)))
+        for name, arguments, end in (
+            ("read_file", {"path": "work/big.log"}, r"Continue with start=\d+"),
+            ("search_files", {"text": "line 77 the"}, None),
+            ("list_files", {"folder": "work"}, None),
+        ):
+            with self.subTest(name):
+                result = self.client_.call_tool(name, arguments, max_text=1000)
+                text = result["content"][0]["text"]
+                self.assertLessEqual(len(text), 1000)
+                if end is not None:
+                    self.assertGreater(len(text), 600)
+                    self.assertRegex(text[-120:], end)
 
     def test_writing(self):
         self.assertEqual(
@@ -324,6 +416,16 @@ class WithTools(FilesCase):
         with open(kept, encoding="utf-8") as file:
             self.assertEqual(file.read(), "one\ntwo\nthree\n")
         self.assertEqual(self.content("notes/new.txt"), b"four")
+        # The ending was a guess of the model. A new file may have any.
+        self.assertEqual(
+            self.call("write_file", path="notes/new.md", text="four\n", mode="append"),
+            "Added 1 line to notes/new.txt.",
+        )
+        self.assertEqual(
+            self.call("write_file", path="notes/new.md", text="x"),
+            "Created notes/new.md with 1 line.",
+        )
+        self.assertEqual(self.content("notes/new.txt"), b"four\nfour\n")
         self.call("write_file", path="notes/deep/er/x.md", text="ä")
         self.assertEqual(self.content("notes/deep/er/x.md"), "ä".encode())
         self.assertEqual([n for n in os.listdir(self.notes) if n.endswith(".new")], [])

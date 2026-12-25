@@ -9,8 +9,9 @@ import unittest
 from unittest import mock
 
 from hallway import Hallway, tool
-from hallway.device import facts, governor, termux
-from hallway.device.governor import Governor, economical_cores
+from hallway.device import cores, facts, governor, termux
+from hallway.device.cores import economical_cores, fast_cores
+from hallway.device.governor import Governor
 from hallway.resources import updates
 from hallway.sandbox import pool
 
@@ -341,16 +342,16 @@ class Memory(PhoneCase):
 
 
 class Cores(PhoneCase):
-    def speeds(self, *speeds):
+    def speeds(self, *speeds, name="cpufreq/cpuinfo_max_freq"):
         """Pretend that the processor has these cores."""
         folder = self.tempdir()
         for number, speed in enumerate(speeds):
-            path = os.path.join(folder, f"cpu{number}", "cpufreq")
-            os.makedirs(path)
-            with open(os.path.join(path, "cpuinfo_max_freq"), "w", encoding="ascii") as file:
+            path = os.path.join(folder, f"cpu{number}", name)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="ascii") as file:
                 file.write(f"{speed}\n")
         patches = (
-            mock.patch.object(governor, "_CORES", folder),
+            mock.patch.object(cores, "_CORES", folder),
             mock.patch.object(os, "sched_getaffinity", return_value=set(range(len(speeds)))),
         )
         for patch in patches:
@@ -361,13 +362,25 @@ class Cores(PhoneCase):
         self.speeds(1800000, 1800000, 1800000, 1800000, 2400000, 2400000, 2400000, 3000000)
         self.assertEqual(economical_cores(), (0, 1, 2, 3))
 
+    def test_the_fast_ones(self):
+        self.speeds(1800000, 1800000, 1800000, 1800000, 2400000, 2400000, 2400000, 3000000)
+        self.assertEqual(fast_cores(), (4, 5, 6, 7))
+
+    def test_by_what_they_achieve(self):
+        """The clock of a slow core can be almost as fast as that of a fast one."""
+        self.speeds(*[332] * 6, 1024, 1024, name="cpu_capacity")
+        self.assertEqual(economical_cores(), (0, 1, 2, 3, 4, 5))
+        self.assertEqual(fast_cores(), (6, 7))
+
     def test_if_all_are_alike(self):
         self.speeds(2000000, 2000000)
         self.assertEqual(economical_cores(), ())
+        self.assertEqual(fast_cores(), (0, 1))
 
     def test_if_nobody_knows(self):
-        with mock.patch.object(governor, "_CORES", "/does/not/exist"):
+        with mock.patch.object(cores, "_CORES", "/does/not/exist"):
             self.assertEqual(economical_cores(), ())
+            self.assertEqual(fast_cores(), ())
 
     @unittest.skipUnless(len(os.sched_getaffinity(0)) > 1, "needs two cores")
     def test_plugins_run_there(self):

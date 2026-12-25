@@ -8,6 +8,9 @@ passes through the client's hands.
 
 Legacy clients are asked with an ordinary JSON-RPC request in the other
 direction. Handlers use one call, :func:`ask`, for both.
+
+Many clients cannot ask their user anything. On a phone there is still another
+way to the same person, see :class:`Owner`.
 """
 
 from __future__ import annotations
@@ -21,9 +24,20 @@ from ..protocol import jsonrpc
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any
+    from typing import Any, Protocol
 
+    from .cancel import CancelToken
     from .context import RequestContext
+
+    class Owner(Protocol):
+        """Whoever has the phone in the hand, such as :mod:`hallway.device.owner`."""
+
+        def is_present(self) -> bool: ...
+
+        def answer(
+            self, params: dict[str, Any], who: str, cancel: CancelToken | None = None
+        ) -> dict[str, Any]: ...
+
 
 #: The requests a server may embed, and the capability each one needs.
 CAPABILITY_FOR = {
@@ -46,13 +60,17 @@ def ask(ctx: RequestContext, requests: dict[str, dict[str, Any]]) -> dict[str, d
     if ctx.modern:
         answers = known_answers(ctx)
         missing = {key: req for key, req in requests.items() if key not in answers}
+        answers.update(_ask_owner(ctx, missing))
+        missing = {key: req for key, req in missing.items() if key not in answers}
         if missing:
             raise InputRequired(missing)
         return {key: answers[key] for key in requests}
     for request in requests.values():
         _require_support(ctx, request)
-    collected = {}
+    collected = _ask_owner(ctx, requests)
     for key, request in requests.items():
+        if key in collected:
+            continue
         params = request.get("params")
         if params is not None and params.get("mode") == "url":
             # Only the protocol of 2025-11-25 has this field, and demands it.
@@ -65,6 +83,46 @@ def ask(ctx: RequestContext, requests: dict[str, dict[str, Any]]) -> dict[str, d
         finally:
             ctx.clock.resume()
     return collected
+
+
+def _ask_owner(ctx: RequestContext, requests: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Let the owner of the phone answer what the client cannot ask."""
+    owner = ctx.server.owner
+    mine = [
+        request
+        for request in requests.items()
+        if request[1]["method"] == "elicitation/create"
+        and not ctx.client_supports("elicitation", _mode_of(request[1]))
+    ]
+    if owner is None or not mine or not owner.is_present():
+        return {}
+    for request in requests.values():
+        _require_support(ctx, request)  # so that nobody answers in vain
+    who = str(ctx.params.get("name") or ctx.params.get("uri") or "")
+    ctx.pulse("The phone shows a question")
+    found = {}
+    for key, request in mine:
+        ctx.clock.pause()
+        try:
+            # If the client has to repeat the request, this is not asked again.
+            found[key] = ctx.answers[key] = owner.answer(
+                request.get("params") or {}, who, ctx.cancel
+            )
+        finally:
+            ctx.clock.resume()
+    return found
+
+
+def can_ask(ctx: RequestContext, capability: str, mode: str | None = None) -> bool:
+    """Whether somebody can answer: the client, or for a question, the owner of the phone."""
+    if ctx.client_supports(capability, mode):
+        return True
+    owner = ctx.server.owner
+    return capability == "elicitation" and owner is not None and owner.is_present()
+
+
+def _mode_of(request: dict[str, Any]) -> str:
+    return str((request.get("params") or {}).get("mode", "form"))
 
 
 def known_answers(ctx: RequestContext) -> dict[str, dict[str, Any]]:
@@ -124,10 +182,8 @@ def _require_support(ctx: RequestContext, request: dict[str, Any]) -> None:
     capability = CAPABILITY_FOR.get(method)
     if capability is None:
         raise RpcError(jsonrpc.INTERNAL_ERROR, f"Internal error: {method} is not an input request")
-    mode = None
-    if capability == "elicitation":
-        mode = (request.get("params") or {}).get("mode", "form")
-    if ctx.client_supports(capability, mode):
+    mode = _mode_of(request) if capability == "elicitation" else None
+    if can_ask(ctx, capability, mode):
         return
     message = f"The client does not support {capability}, which this request needs"
     raise missing_capability(ctx, message, capability, {mode: {}} if mode == "url" else {})
@@ -172,7 +228,12 @@ def _seal(ctx: RequestContext, state: dict[str, Any]) -> str:
 
     state = {**state, "expires": int(time.time() + ctx.server.limits.input_ttl)}
     body = base64.urlsafe_b64encode(jsonrpc.encode(state)).decode("ascii").rstrip("=")
-    return f"{_FORMAT}.{body}.{_mac(ctx, body)}"
+    token = f"{_FORMAT}.{body}.{_mac(ctx, body)}"
+    if len(token) > _MAX_STATE_CHARS:
+        raise RpcError(
+            jsonrpc.INTERNAL_ERROR, "Internal error: the answers so far are too long to go on"
+        )
+    return token
 
 
 def _verify(ctx: RequestContext, token: Any) -> dict[str, Any] | None:

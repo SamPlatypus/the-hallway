@@ -80,13 +80,16 @@ def build(
     options: argparse.Namespace,
     given: Sequence[tuple[str, dict[str, Any]]] | None = None,
     /,
+    *,
+    connectors: dict[str, dict[str, Any]] | None = None,
     **more: Any,
 ) -> Hallway:
     """The server that the configuration and the options describe.
 
     What the options say has to work. What the file says need not at the moment,
     because it may be on a memory card that is not there. ``given`` is what to
-    share in addition, if it is not what the options say.
+    share in addition, if it is not what the options say, and ``connectors`` what
+    to plug in.
     """
     from ..app import Hallway
 
@@ -96,6 +99,8 @@ def build(
     def adjust(config: Config) -> None:
         for kind, details in given:
             config.add(kind, details)
+        for name, settings in (connectors or {}).items():
+            config.plug(name, settings)
         if getattr(options, "model", None) is not None:
             config.set("model", options.model or "on")
         for key in ("plugins", "prompts"):

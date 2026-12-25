@@ -57,6 +57,11 @@ class Resources:
         self._updates = Updates(self)
         #: Knows the addresses of shared files. See :meth:`address`.
         self.short_names: Callable[[str], str] | None = None
+        #: Finds the full path of a file that is shared, by the name that a model uses.
+        self.locate: Callable[[str], str] | None = None
+        #: Asked for addresses that are not in any list, such as those that the tools
+        #: of another server mention. Returns None for what it does not know either.
+        self.unlisted: Callable[[str], Entry | None] | None = None
 
     def add(self, *things: Any) -> None:
         """Offer functions marked with ``@resource``, :class:`Resource` objects or classes.
@@ -124,6 +129,9 @@ class Resources:
                 if values is not None:
                     best = template.weight, entry, values
         if best is None:
+            other = self.unlisted(uri) if self.unlisted is not None else None
+            if other is not None:
+                return other, {}
             raise NotFound(f"There is no {uri}{self._similar(uri)}")
         return best[1], best[2]
 

@@ -1,0 +1,166 @@
+"""What a model file says about itself.
+
+The files of llama.cpp begin with facts: how the model is built, how long a text
+may be, and the template that puts a conversation into the form that it knows.
+Nothing else is read here, so this takes a moment even for gigabytes.
+"""
+
+from __future__ import annotations
+
+import mmap
+import os
+import struct
+
+from ..errors import ToolError
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+#: The facts, with all words that the model knows, are much shorter than this.
+_MAX_FACTS = 256 << 20
+_NUMBERS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q"}
+_NUMBERS[12] = "d"
+_TEXT, _LIST = 8, 9
+_ARCHITECTURE, _TEMPLATE = "general.architecture", "tokenizer.chat_template"
+
+
+class ModelFile:
+    """A ``.gguf`` file. Raises :class:`ToolError` if it is something else."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        try:
+            self.size = os.path.getsize(path)
+            with open(path, "rb") as file:
+                facts = _read(file.fileno(), self.size)
+        except (OSError, ValueError, struct.error) as exc:
+            raise ToolError(f"{path} cannot be read as a language model: {exc}") from exc
+        #: How it is built, such as ``gemma3``.
+        self.architecture = str(facts.get(_ARCHITECTURE, ""))
+        #: The template for conversations. Empty if there is none.
+        self.template = str(facts.get(_TEMPLATE, ""))
+        #: For how many tokens there can be room. 0 if it does not say.
+        self.context = int(facts.get(f"{self.architecture}.context_length", 0))
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.path)
+
+    @property
+    def leaves_tools_out(self) -> bool:
+        """Whether its own template says nothing about tools, but ours fits.
+
+        That is so for Gemma 3 and its relatives, which all take turns in the
+        same way. The tools would be dropped without a word.
+        """
+        return "<start_of_turn>" in self.template and "tools" not in self.template
+
+
+def _read(fd: int, size: int) -> dict[str, Any]:
+    with mmap.mmap(fd, min(size, _MAX_FACTS), access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            raise ValueError("it is not a GGUF file")
+        number, _, count = struct.unpack_from("<IQQ", data, 4)
+        if number not in (2, 3):
+            raise ValueError(f"it is in version {number} of the format")
+        found: dict[str, Any] = {}
+        at = 24
+        for _ in range(count):
+            key, at = _text(data, at)
+            kind = struct.unpack_from("<I", data, at)[0]
+            at += 4
+            if kind == _TEXT:
+                found[key], at = _text(data, at)
+            elif kind == _LIST:
+                at = _behind_list(data, at)
+            else:
+                form = f"<{_NUMBERS[kind]}" if kind in _NUMBERS else ""
+                if not form:
+                    raise ValueError(f"{key} has the unknown type {kind}")
+                found[key] = struct.unpack_from(form, data, at)[0]
+                at += struct.calcsize(form)
+            if _TEMPLATE in found and f"{found.get(_ARCHITECTURE)}.context_length" in found:
+                break  # the rest does not matter here
+        return found
+
+
+def _text(data: mmap.mmap, at: int) -> tuple[str, int]:
+    end = at + 8 + struct.unpack_from("<Q", data, at)[0]
+    if end > len(data):
+        raise ValueError("it is incomplete")
+    return data[at + 8 : end].decode("utf-8", "replace"), end
+
+
+def _behind_list(data: mmap.mmap, at: int) -> int:
+    """Skip a list. The one with all words has hundreds of thousands of them."""
+    kind: int
+    count: int
+    kind, count = struct.unpack_from("<IQ", data, at)
+    at += 12
+    if kind in _NUMBERS:
+        return at + count * struct.calcsize(f"<{_NUMBERS[kind]}")
+    length = struct.Struct("<Q").unpack_from
+    for _ in range(count):
+        at = at + 8 + length(data, at)[0] if kind == _TEXT else _behind_list(data, at)
+    return at
+
+
+# -- finding them ---------------------------------------------------------
+
+
+#: Where people keep models. The second value says how deep the folders are.
+_FOLDERS = (
+    (".", 1),
+    ("~/models", 4),
+    ("~", 1),
+    ("~/llama.cpp/models", 4),
+    ("~/.cache/llama.cpp", 2),
+    ("~/.cache/huggingface/hub", 6),
+    ("downloads:", 2),
+    ("documents:", 2),
+)
+#: Further parts of a model, and what makes a model see.
+_NOT_FIRST = "-of-"
+_EYES = "mmproj"
+
+
+def find_models() -> list[str]:
+    """The paths of all models in the usual folders."""
+    from ..device.paths import expand_path
+    from ..errors import NotFound
+
+    found: dict[str, None] = {}
+    seen: set[str] = set()
+    for name, depth in _FOLDERS:
+        try:
+            folder = os.path.abspath(expand_path(name))
+        except NotFound:
+            continue
+        for path in _models_in(folder, depth):
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen.add(real)
+                found[path] = None
+    return list(found)
+
+
+def _models_in(folder: str, depth: int) -> list[str]:
+    try:
+        with os.scandir(folder) as entries:
+            items = sorted(entries, key=lambda entry: entry.name)
+    except OSError:
+        return []
+    found = []
+    for item in items:
+        name = item.name.lower()
+        try:
+            if name.endswith(".gguf") and item.is_file():
+                is_part = _NOT_FIRST in name and "-00001-of-" not in name
+                if _EYES not in name and not is_part:
+                    found.append(item.path)
+            elif depth > 1 and item.is_dir(follow_symlinks=False):
+                found += _models_in(item.path, depth - 1)
+        except OSError:
+            continue
+    return found

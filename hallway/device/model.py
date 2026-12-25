@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from ..server.core import Server
 
 DEFAULT_URL = "http://127.0.0.1:8080"
+#: Every chat template of this package contains these words in a comment.
+OUR_TEMPLATE = "hallway/chat/form.py"
 #: Reading a long text takes a phone minutes before the first word is written.
 SECONDS = 600.0
 _MAX_ANSWER_CHARS = 1_000_000
@@ -41,12 +43,23 @@ class _Refused(ToolError):
         self.status = status
 
 
+class TooLong(_Refused):
+    """The conversation does not fit into the context of the model."""
+
+    def __init__(self, status: int, message: str, tokens: int, room: int) -> None:
+        super().__init__(status, message)
+        #: How long it is, and how long it may be, both in tokens.
+        self.tokens = tokens
+        self.room = room
+
+
 class LocalModel(LocalService):
     """Lets a language model answer.
 
     ``url`` is where it can be reached, and ``key`` its password, if it has one.
-    A ``model`` has to be named only if there are several. ``seconds`` is how
-    long it may be silent.
+    Without a ``key`` it is what the ``key_file`` contains, as soon as there is
+    such a file. A ``model`` has to be named only if there are several.
+    ``seconds`` is how long it may be silent.
     """
 
     def __init__(
@@ -54,6 +67,7 @@ class LocalModel(LocalService):
         url: str = DEFAULT_URL,
         *,
         key: str = "",
+        key_file: str = "",
         model: str = "",
         seconds: float = SECONDS,
         headers: Mapping[str, str] | None = None,
@@ -62,6 +76,7 @@ class LocalModel(LocalService):
         self.base = self.base.removesuffix("/v1")
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
+        self._key_file = "" if key else key_file
         self.model = model
         self.seconds = seconds
 
@@ -70,8 +85,9 @@ class LocalModel(LocalService):
 
         ``name``, and from llama-server also ``context`` (for how many tokens
         there is room), ``tools`` (whether its chat template knows them),
-        ``system`` (the same for a system prompt) and ``images``. Raises
-        :class:`ToolError` if nobody answers.
+        ``ours`` (whether this is the template of :mod:`hallway.chat`),
+        ``system`` (whether it knows a system prompt), ``images``, and ``build``
+        (the version of llama-server). Raises :class:`ToolError` if nobody answers.
         """
         try:
             facts = self._get("/props", seconds)
@@ -87,19 +103,57 @@ class LocalModel(LocalService):
         for name, value in (
             ("context", room),
             ("tools", abilities.get("supports_tools")),
+            ("ours", OUR_TEMPLATE in str(facts.get("chat_template") or "") or None),
             ("system", abilities.get("supports_system_role")),
             ("images", (facts.get("modalities") or {}).get("vision")),
+            ("build", facts.get("build_info")),
         ):
             if value is not None:
                 found[name] = value
         return found
 
+    def last_task(self, seconds: float = 3.0) -> int | None:
+        """The number of the request that has used the model last, whoever sent it.
+
+        ``None`` if the server of the model does not say so, or is too busy.
+        """
+        try:
+            slots = self._exchange("GET", "/slots", None, seconds)
+        except ToolError:
+            return None
+        first = slots[0] if isinstance(slots, list) and slots else None
+        number = first.get("id_task") if isinstance(first, dict) else None
+        return number if isinstance(number, int) else None
+
     def _get(self, path: str, seconds: float) -> dict[str, Any]:
+        return self._object("GET", path, None, seconds)
+
+    def post(self, path: str, body: dict[str, Any], seconds: float = 60.0) -> dict[str, Any]:
+        """Ask the server of the model for something else than an answer."""
+        return self._object("POST", path, json.dumps(body).encode("ascii"), seconds)
+
+    def _object(self, method: str, path: str, body: bytes | None, seconds: float) -> dict[str, Any]:
+        answer = self._exchange(method, path, body, seconds)
+        if not isinstance(answer, dict):
+            raise ToolError(f"What answers at {self.origin} is not a language model.")
+        return answer
+
+    def _headers(self) -> dict[str, str]:
+        found = {"Content-Type": "application/json", **self.headers}
+        if self._key_file:
+            try:
+                with open(self._key_file, encoding="ascii") as file:
+                    found["Authorization"] = f"Bearer {file.read().strip()}"
+            except OSError:
+                pass  # it has no password then
+        return found
+
+    def _exchange(self, method: str, path: str, body: bytes | None, seconds: float) -> Any:
         import http.client
 
         connection = self.connect(seconds)
         try:
-            connection.request("GET", self.base + path, headers=self.headers)
+            connection.request(method, self.base + path, body, self._headers())
             answer = connection.getresponse()
             body = answer.read(_MAX_ANSWER_CHARS)
         except ConnectionRefusedError:
@@ -109,14 +163,11 @@ class LocalModel(LocalService):
         finally:
             connection.close()
         if answer.status != 200:
-            raise _Refused(answer.status, _explain(answer.status, body))
+            raise _refusal(answer.status, body)
         try:
-            facts = json.loads(body)
+            return json.loads(body)
         except ValueError:
-            facts = None
-        if not isinstance(facts, dict):
-            raise ToolError(f"What answers at {self.origin} is not a language model.")
-        return facts
+            return None
 
     # -- as a part of a server --------------------------------------------
 
@@ -169,23 +220,47 @@ class LocalModel(LocalService):
         Raises :class:`CannotAsk` if there is no model at the address, and
         another :class:`ToolError` if it cannot answer.
         """
+        return self._collect(
+            self.chat(self._request(params), cancel=cancel), params, on_text, on_read
+        )
+
+    def chat(
+        self, request: dict[str, Any], *, cancel: CancelToken | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Send a request in the protocol of OpenAI, and yield the answer piece by piece.
+
+        The request needs only ``messages``. Each piece is a ``chat.completion.chunk``.
+        Whoever stops asking for more ends the request, so that the model does not
+        go on for nothing. Raises the same errors as :meth:`generate`.
+        """
+        return self.stream("/v1/chat/completions", request, cancel=cancel)
+
+    def stream(
+        self, path: str, request: dict[str, Any], *, cancel: CancelToken | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Send any request that is answered piece by piece."""
         import http.client
 
         from ..kit.failure import duration
 
+        # Others than llama-server do not know "return_progress", and ignore it.
+        request = {"stream": True, "return_progress": True, **request}
+        if self.model:
+            request.setdefault("model", self.model)
         connection = self.connect(self.seconds)
         stream: socket.socket | None = None
         # The connection itself forgets the socket if the answer is the last one.
         remove = cancel and cancel.on_cancel(lambda: _shut(stream or connection.sock))
         try:
-            body = json.dumps(self._request(params)).encode("ascii")
-            headers = {"Content-Type": "application/json", **self.headers}
-            connection.request("POST", f"{self.base}/v1/chat/completions", body, headers)
+            body = json.dumps(request).encode("ascii")
+            connection.request("POST", self.base + path, body, self._headers())
             stream = connection.sock
             with connection.getresponse() as answer:
                 if answer.status != 200:
-                    raise ToolError(_explain(answer.status, answer.read(100_000)))
-                return self._collect(answer, params, on_text, on_read)
+                    raise _refusal(answer.status, answer.read(100_000))
+                yield from _events(answer)
+            if cancel is not None:
+                cancel.raise_if_cancelled()  # which looks like the end
         except TimeoutError:
             raise ToolError(
                 f"The language model has said nothing for {duration(self.seconds)}."
@@ -206,7 +281,7 @@ class LocalModel(LocalService):
             connection.close()
 
     def _absent(self) -> CannotAsk:
-        text = f"There is no language model at {self.origin}. Is it running?"
+        text = f"There is no language model at {self.origin}. Start it with: hallway llama"
         return CannotAsk(text, "sampling")
 
     def _request(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -229,15 +304,12 @@ class LocalModel(LocalService):
             pieces = message["content"]
             if isinstance(pieces, list) and all(piece["type"] == "text" for piece in pieces):
                 message["content"] = "\n\n".join(piece["text"] for piece in pieces)
-        # Others than llama-server do not know "return_progress", and ignore it.
-        body: dict[str, Any] = {"messages": messages, "stream": True, "return_progress": True}
+        body: dict[str, Any] = {"messages": messages}
         for ours, theirs in (("maxTokens", "max_tokens"), ("stopSequences", "stop")):
             if params.get(ours):
                 body[theirs] = params[ours]
         if params.get("temperature") is not None:
             body["temperature"] = params["temperature"]
-        if self.model:
-            body["model"] = self.model
         choices = _choices(params)
         if choices:
             schema = {"type": "string", "enum": choices}
@@ -249,7 +321,7 @@ class LocalModel(LocalService):
 
     def _collect(
         self,
-        answer: http.client.HTTPResponse,
+        answer: Iterator[dict[str, Any]],
         params: dict[str, Any],
         on_text: Callable[[str], object] | None,
         on_read: Callable[[int, int], object] | None,
@@ -258,7 +330,7 @@ class LocalModel(LocalService):
         text = ""
         reason = None
         model = self.model
-        for event in _events(answer):
+        for event in answer:
             model = event.get("model") or model
             progress = event.get("prompt_progress")
             if progress and on_read is not None:
@@ -270,6 +342,7 @@ class LocalModel(LocalService):
                 if piece and on_text is not None:
                     on_text(piece)
             if len(text) > _MAX_ANSWER_CHARS:
+                reason = "length"
                 break
         if reason is None:
             raise ToolError("The language model has stopped in the middle of its answer.")
@@ -317,11 +390,11 @@ def _events(answer: http.client.HTTPResponse) -> Iterator[dict[str, Any]]:
         except ValueError:
             continue
         if "error" in event:
-            raise ToolError(_explain(500, data))
+            raise _refusal(500, data)
         yield event
 
 
-def _explain(status: int, body: bytes) -> str:
+def _refusal(status: int, body: bytes) -> _Refused:
     """What an error means, in words that help."""
     try:
         error = json.loads(body)["error"]
@@ -329,15 +402,16 @@ def _explain(status: int, body: bytes) -> str:
     except (ValueError, KeyError, TypeError):
         error, message = {}, body[:200].decode("utf-8", "replace").strip()
     if error.get("type") == "exceed_context_size_error":
-        return (
-            f"The text is too long for the language model: {error.get('n_prompt_tokens')} tokens, "
-            f"but there is only room for {error.get('n_ctx')}."
-        )
+        tokens, room = error.get("n_prompt_tokens") or 0, error.get("n_ctx") or 0
+        text = f"The text is too long for the language model: {tokens} tokens, "
+        return TooLong(status, f"{text}but there is only room for {room}.", tokens, room)
     if status == 503:
-        return "The language model is not ready yet. Try again in a moment."
-    if status in (401, 403):
-        return "The language model needs a key. Start the server with the right one."
-    return f"The language model refuses to answer ({status}): {message[:300]}"
+        message = "The language model is not ready yet. Try again in a moment."
+    elif status in (401, 403):
+        message = "The language model needs a key. Start the server with the right one."
+    else:
+        message = f"The language model refuses to answer ({status}): {message[:300]}"
+    return _Refused(status, message)
 
 
 def _shut(stream: socket.socket | None) -> None:

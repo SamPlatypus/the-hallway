@@ -1,4 +1,4 @@
-"""``hallway new``: starting a plugin or a prompt from a template."""
+"""``hallway new``: starting a plugin, a prompt or a connector from a template."""
 
 from __future__ import annotations
 
@@ -31,6 +31,13 @@ def templates() -> dict[str, str]:
 def is_prompt(template: str) -> bool:
     """Whether a template is for a prompt, which is a text file."""
     return os.path.isfile(os.path.join(_TEMPLATES, f"{template}.md"))
+
+
+def place_of(template: str) -> str:
+    """The folder of a home that this belongs to: plugins, prompts or connectors."""
+    if is_prompt(template):
+        return "prompts"
+    return "connectors" if template == "connector" else "plugins"
 
 
 def plugin_name(text: str) -> str:

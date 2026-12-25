@@ -697,7 +697,7 @@ class Commands(CommandCase):
 
 
 # Their own tests are elsewhere.
-del CommandCase, HomeCase
+del CommandCase
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from .context import RequestContext
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import Callable, Hashable
     from typing import Any
 
     from .cancel import CancelToken
@@ -94,6 +94,8 @@ class Connection:
         self.stateless = stateless
         self.legacy: LegacySession | None = None
         self.closed = False
+        #: Called when it is closed, whoever did that.
+        self.on_close: Callable[[], object] | None = None
         self._lock = threading.Lock()
         self._active: dict[Hashable, RequestContext] = {}
         self._replies: dict[Hashable, _Reply] = {}
@@ -278,6 +280,8 @@ class Connection:
             reply.cancel()
         self.server.hub.remove_legacy(self)
         self.server.connection_closed(self)
+        if self.on_close is not None:
+            self.on_close()
 
     # -- requests to a legacy client -------------------------------------
 

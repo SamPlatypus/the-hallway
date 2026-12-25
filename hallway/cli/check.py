@@ -1,4 +1,4 @@
-"""``hallway check``: what is wrong with plugins and prompts, or could be better."""
+"""``hallway check``: what is wrong with plugins, prompts and connectors, or could be better."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import time
 
 from .. import log
 from ..app import Hallway
+from ..connectors.kinds import own_kinds
 from ..device.paths import shorten
 from ..errors import HallwayError, NotFound
 from ..home import Home
@@ -37,7 +38,8 @@ def check(options: argparse.Namespace) -> int:
     folder = PluginFolder(home.plugins, data=home.data)
     paths = [_find(home, name) for name in options.names]
     if not options.names:
-        paths = [*folder.units(), *PromptFolder(home.prompts).units()]
+        kinds = [os.path.join(home.connectors, f"{kind}.py") for kind in own_kinds(home.connectors)]
+        paths = [*folder.units(), *PromptFolder(home.prompts).units(), *kinds]
     if not paths:
         print(f"There is nothing in {shorten(home.plugins)} and {shorten(home.prompts)}.")
         print("Start a plugin with: hallway new NAME")
@@ -45,12 +47,15 @@ def check(options: argparse.Namespace) -> int:
     good = True
     names: Names = {}
     prompts = [path for path in paths if path.endswith(".md")]
+    connectors = [path for path in paths if os.path.dirname(path) == home.connectors]
     try:
         for path in paths:
-            if path not in prompts:
+            if path not in (*prompts, *connectors):
                 good = _check_plugin(folder, path, names) and good
     finally:
         folder.stop()
+    for path in connectors:
+        good = _check_connector(path, names) and good
     if prompts:
         with open_app(options, reports_failures=True) as app:
             for path in prompts:
@@ -61,7 +66,7 @@ def check(options: argparse.Namespace) -> int:
 def _find(home: Home, name: str) -> str:
     places = [
         os.path.join(folder, name + suffix)
-        for folder in (home.plugins, home.prompts)
+        for folder in (home.plugins, home.prompts, home.connectors)
         for suffix in ("", ".py", ".md")
     ]
     for path in (*places, name):
@@ -69,6 +74,13 @@ def _find(home: Home, name: str) -> str:
             return os.path.abspath(path)
     where = f"{shorten(home.plugins)} or {shorten(home.prompts)}"
     raise HallwayError(f"there is no plugin or prompt {name} in {where}")
+
+
+def _complaint(exc: Exception) -> str:
+    """What is wrong. The name of a mistake in Python helps those who look for it."""
+    if isinstance(exc, (HallwayError, ValueError)) and not isinstance(exc, SyntaxError):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _is_new(names: Names, kind: str, key: str, path: str) -> None:
@@ -106,10 +118,7 @@ def _check_plugin(folder: Any, path: str, names: Names) -> bool:
             for item in ready["items"]
         ]
     except Exception as exc:
-        text = str(exc)
-        if not isinstance(exc, (HallwayError, ValueError)) or isinstance(exc, SyntaxError):
-            text = f"{type(exc).__name__}: {text}"
-        print(styled(wrap(text, "  "), "red"))
+        print(styled(wrap(_complaint(exc), "  "), "red"))
         return False
     took = (time.perf_counter() - started) * 1000
     memory = f", {ready['rss'] / 1024:.0f} MB" if ready.get("rss") else ""
@@ -122,19 +131,31 @@ def _check_plugin(folder: Any, path: str, names: Names) -> bool:
         key = definition[KINDS[kind].key]
         _is_new(names, kind, key, path)
         print()
-        if kind == "tool":
-            _describe_tool(key, definition)
-            continue
-        if kind == "prompt":
-            print(f"{_signature(key, extra['arguments'])}, a prompt")
-        else:
-            print(f"  {styled(key, 'bold')} (resource)")
-        if definition.get("description"):
-            print(wrap(definition["description"], "    "))
-        else:
-            _hint("Say in a docstring what it is.")
+        _describe(kind, key, definition, extra)
     print()
     return True
+
+
+def _describe(kind: str, key: str, definition: dict[str, Any], extra: dict[str, Any]) -> None:
+    if kind == "tool":
+        _describe_tool(key, definition)
+        return
+    if kind == "handler":
+        print(_signature(key, definition["inputSchema"]))
+        events = ", ".join(definition["events"])
+        text = f"is called by a server when this happens: {events}"
+        print(styled(wrap(text, "    "), "dim"))
+        if definition.get("description"):
+            print(wrap(definition["description"], "    "))
+        return
+    if kind == "prompt":
+        print(f"{_signature(key, extra['arguments'])}, a prompt")
+    else:
+        print(f"  {styled(key, 'bold')} (resource)")
+    if definition.get("description"):
+        print(wrap(definition["description"], "    "))
+    else:
+        _hint("Say in a docstring what it is.")
 
 
 def _describe_tool(name: str, definition: dict[str, Any]) -> None:
@@ -152,6 +173,51 @@ def _weigh_tool(definition: dict[str, Any], what: str = "takes") -> None:
         _hint(line)
 
 
+# -- connectors ----------------------------------------------------------
+
+
+def _check_connector(path: str, names: Names) -> bool:
+    """Look at the class, without connecting to anything."""
+    from ..connectors import kinds
+    from ..connectors.base import Connector, settings_of
+    from ..connectors.manager import full_address, full_name
+    from ..registry import definitions
+
+    print(styled(os.path.basename(path), "bold"))
+    name = os.path.splitext(os.path.basename(path))[0]
+    try:
+        cls = kinds.load(path)
+        settings = settings_of(cls).schema
+        # Its methods are enough. It cannot be created without its settings.
+        items = Connector.items(object.__new__(cls))
+        found = []
+        for item in items:
+            definition = item.definition()
+            if item.kind in ("tool", "prompt"):
+                definition = {**definition, "name": full_name(name, definition["name"])}
+            for key in {"uri", "uriTemplate"} & definition.keys():
+                definition = {**definition, key: full_address(name, definition[key])}
+            found.append((item.kind, definitions.check(item.kind, definition), item.extra()))
+    except Exception as exc:
+        print(styled(wrap(_complaint(exc), "  "), "red"))
+        return False
+    print("  runs inside the server, so it may do whatever you may do")
+    properties = settings.get("properties", {})
+    required = settings.get("required", ())
+    for setting in properties:
+        needed = " (needed)" if setting in required else ""
+        print(
+            wrap(f"setting {setting}{needed}: {properties[setting].get('description', '')}", "  ")
+        )
+    for kind, definition, extra in found:
+        key = definition[KINDS[kind].key]
+        _is_new(names, kind, key, path)
+        print()
+        _describe(kind, key, definition, extra)
+    print()
+    return True
+
+
 # -- prompts -------------------------------------------------------------
 
 
@@ -164,10 +230,7 @@ def _check_prompt(app: Hallway, path: str, names: Names) -> bool:
         prompt = read_prompt(path, is_named=True)
         definition = definitions.check("prompt", prompt.definition())
     except Exception as exc:
-        text = str(exc)
-        if not isinstance(exc, HallwayError):
-            text = f"{type(exc).__name__}: {text}"
-        print(styled(wrap(text, "  "), "red"))
+        print(styled(wrap(_complaint(exc), "  "), "red"))
         return False
     _is_new(names, "prompt", prompt.name, path)
     print(_signature(prompt.name, prompt.extra()["arguments"]))

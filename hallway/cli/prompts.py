@@ -51,10 +51,7 @@ def prompts(options: argparse.Namespace) -> int:
 def prompt(options: argparse.Namespace) -> int:
     app = open_app(options)
     if options.answered and app.model is None:
-        from ..manifest import model_of
-
-        assert app.manifest is not None
-        app.use_model(model_of(app.manifest.config))
+        app.use_model(app.language_model())
     with (
         app,
         app.client(

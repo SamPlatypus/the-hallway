@@ -3,6 +3,9 @@
 A definition is a plain dict in the form that the latest protocol version
 sends. :func:`check` finds mistakes in it, and :func:`render` leaves out what an
 older protocol version does not know.
+
+Handlers of events are here as well, because they come from the same places, have
+versions and can be switched off. Clients never hear of them.
 """
 
 from __future__ import annotations
@@ -22,6 +25,10 @@ TOOL = "tool"
 RESOURCE = "resource"
 TEMPLATE = "template"
 PROMPT = "prompt"
+HANDLER = "handler"
+
+#: These may change something, unless they say that they do not.
+CHANGING = frozenset({TOOL, HANDLER})
 
 
 class Kind:
@@ -35,6 +42,7 @@ class Kind:
         #: What list-changed notifications call it.
         self.group = group
         #: The method that lists it, and the field with the list in the result.
+        #: Both are empty if clients cannot see it.
         self.method = method
         self.field = field
 
@@ -44,6 +52,7 @@ KINDS = {
     RESOURCE: Kind("uri", "resources", "resources/list", "resources"),
     TEMPLATE: Kind("uriTemplate", "resources", "resources/templates/list", "resourceTemplates"),
     PROMPT: Kind("name", "prompts", "prompts/list", "prompts"),
+    HANDLER: Kind("name", "handlers", "", ""),
 }
 
 #: Definitions are read by a model with little room, so this is plenty.
@@ -147,6 +156,15 @@ _SHAPES = {
         },
     ),
 }
+_SHAPES[HANDLER] = _object(
+    ["name", "events", "inputSchema"],
+    {
+        "name": _TEXT,
+        "description": {"type": "string"},
+        "events": {"type": "array", "items": _TEXT, "minItems": 1},
+        "inputSchema": _SHAPES[TOOL]["properties"]["inputSchema"],
+    },
+)
 _compiled: dict[str, Schema] = {}
 
 
@@ -182,13 +200,13 @@ def check(kind: str, definition: dict[str, Any]) -> dict[str, Any]:
         raise DefinitionError(f"{label}: cannot be written as JSON: {exc}") from None
     if len(text) > MAX_DEFINITION_BYTES:
         raise DefinitionError(f"{label}: is larger than {MAX_DEFINITION_BYTES // 1024} KiB")
+    for field in ("inputSchema", "outputSchema"):
+        if field in definition:
+            try:
+                Schema(definition[field])
+            except SchemaError as exc:
+                raise DefinitionError(f"{label}: {field}: {exc}") from None
     if kind == TOOL:
-        for field in ("inputSchema", "outputSchema"):
-            if field in definition:
-                try:
-                    Schema(definition[field])
-                except SchemaError as exc:
-                    raise DefinitionError(f"{label}: {field}: {exc}") from None
         try:
             header_parameters(definition["inputSchema"])
         except InvalidHeaderMapping as exc:

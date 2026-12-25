@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..errors import ToolError
-from ..kit.item import Item, finish, mark, snake_case
+from ..kit.item import Item, mark, snake_case
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -96,6 +96,7 @@ class Prompt(Item):
     """
 
     kind = "prompt"
+    work = "fill"
 
     #: Defaults to the name of the class, ``explain``.
     name: str = ""
@@ -195,7 +196,7 @@ class Prompt(Item):
             raise ToolError(f"An argument cannot be used: {exc}") from exc
         if parameters.context is not None:
             arguments[parameters.context] = context
-        return {"messages": to_messages(finish(self.fill(**arguments)))}
+        return {"messages": to_messages(context._link.finish(self.fill(**arguments)))}
 
     def complete(self, params: dict[str, Any], context: Context) -> dict[str, Any]:
         from ..kit import choices

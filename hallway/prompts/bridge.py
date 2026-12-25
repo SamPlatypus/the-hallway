@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from .feature import Prompts
 
 _READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+#: What the names of the roles in front of the messages need.
+_ROLE_CHARS = 100
 _SOURCE = "prompt tools"
 _LEAD = "Follow these instructions now:\n\n"
 
@@ -36,7 +38,7 @@ class PromptTools:
 
     def __init__(self, prompts: Prompts, *, max_text: int = 20_000) -> None:
         """``max_text`` is how many characters a tool may return."""
-        self._room = max_text - 100
+        self._max_text = max_text
         self._prompts = prompts
         self._registry = prompts.registry
         self._lock = threading.Lock()
@@ -76,7 +78,8 @@ class PromptTools:
     def fill(self, name: str, arguments: dict[str, Any], request: RequestContext) -> dict[str, Any]:
         """Fill in a prompt. Returns the result of a tool."""
         try:
-            found = self._prompts.fill(name, arguments, request, max_text=self._room)
+            room = min(self._max_text, request.max_text) - len(_LEAD) - _ROLE_CHARS
+            found = self._prompts.fill(name, arguments, request, max_text=room)
         except RpcError as exc:
             raise ToolError(exc.message) from None
         messages = found["messages"]

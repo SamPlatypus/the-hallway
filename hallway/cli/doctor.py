@@ -54,6 +54,7 @@ def doctor(options: argparse.Namespace) -> int:
         ("Storage", examination.storage),
         ("Settings", examination.settings),
         ("Plugins and prompts", examination.plugins),
+        ("Plugged in", examination.connectors),
         ("Server in the background", examination.background),
     ]
     if paths.is_android():
@@ -278,6 +279,9 @@ class _Examination:
         except (HallwayError, ValueError) as exc:
             yield Finding(FIX, str(exc))
             return
+        # What has happened is a matter for a real server.
+        app.events.is_passive = app.connectors.is_passive = True
+        app.connectors.is_curious = False
         self.app = app
         where = shorten(home.config)
         if not os.path.exists(home.config):
@@ -296,14 +300,14 @@ class _Examination:
                 yield Finding(OK, "Tells clients about the phone")
             else:
                 yield Finding(OK, f"Shares the {shared.kind} {shared.name}")
-        yield from self._model(config)
+        yield from self._model(config, home)
 
-    def _model(self, config: Config) -> Iterator[Finding]:
+    def _model(self, config: Config, home: Home) -> Iterator[Finding]:
         from ..manifest import model_of
 
         wanted = config["model"]
         try:
-            model = model_of(config)
+            model = model_of(config, home)
             about = model.about()
         except CannotAsk as exc:
             if wanted:
@@ -319,8 +323,9 @@ class _Examination:
         if about.get("tools") is False:
             yield Finding(
                 NOTE,
-                "Its chat template knows nothing about tools, so llama-server does not even tell "
-                "the model that there are some",
+                "Its chat template knows nothing about tools. Other apps offer some in vain, "
+                "because llama-server does not even tell the model",
+                "Start it with: hallway llama",
             )
         if not wanted:
             yield Finding(
@@ -425,6 +430,43 @@ class _Examination:
                 problem = _why_not(place)
                 if problem is not None:
                     yield Finding(NOTE, f"{name} wants to use {place}. {problem}")
+
+    # -- connectors --------------------------------------------------------
+
+    def connectors(self) -> Iterator[Finding]:
+        """Open each of them, as if somebody wanted to use it."""
+        app = self.app
+        if app is None:
+            yield Finding(NOTE, "Skipped")
+            return
+        assert app.manifest is not None
+        problems = [
+            problem
+            for name, problem in app.manifest.problems.items()
+            if name.startswith("connectors.")
+        ]
+        for problem in problems:
+            yield Finding(FIX, problem)
+        known = app.connectors.status()
+        if not known and not problems:
+            yield Finding(OK, "Nothing, which is fine. To change that: hallway plug")
+        for name, status in known.items():
+            if status["state"] == "off":
+                yield Finding(NOTE, f"{name} is switched off")
+                continue
+            if f"connectors.{name}" in app.manifest.problems:
+                continue
+            started = time.perf_counter()
+            try:
+                app.connectors.refresh(name)
+            except HallwayError as exc:
+                text = str(exc)
+                yield Finding(FIX, text if name in text else f"{name}: {text}")
+                continue
+            took = (time.perf_counter() - started) * 1000
+            offers = sum(map(len, app.connectors.status()[name]["offers"].values()))
+            offered = f" and offers {offers} thing{'' if offers == 1 else 's'}" if offers else ""
+            yield Finding(OK, f"{name} works{offered} ({took:.0f} ms)")
 
     # -- the server in the background --------------------------------------
 

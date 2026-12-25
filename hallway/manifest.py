@@ -174,6 +174,12 @@ class Manifest:
             "model": (self._set_model, (config["model"], config["model_key"])),
             "builtin": (self._set_builtin, (config["builtin"],)),
             "instructions": (self._set_instructions, (config["instructions"],)),
+            "ask_by_notification": (
+                self._app.ask_by_notification,
+                (config["ask_by_notification"],),
+            ),
+            "chat": (self._set_chat, (config["chat.system"], config["chat.allow"])),
+            "events": (self._set_events, (config["events.share"], config["events.keep"])),
         }
         for name, (change, values) in settings.items():
             if name not in self._fixed and self._used.get(name) != values:
@@ -182,6 +188,8 @@ class Manifest:
                     self._used[name] = values
                 except HallwayError as exc:
                     problems[name] = str(exc)
+        if "connectors" not in self._fixed:
+            problems.update(self._app.connectors.follow(config["connectors"]))
         self.problems = problems
         self._next_try = time.monotonic() + RETRY_SECONDS
 
@@ -208,7 +216,7 @@ class Manifest:
         return share.api(headers=headers, **options).name
 
     def _set_model(self, model: str | bool, key: str | None) -> None:
-        self._app.use_model(None if model is False else model_of(self.config))
+        self._app.use_model(None if model is False else model_of(self.config, self._home))
 
     def _set_builtin(self, wanted: bool) -> None:
         from .tools import builtin
@@ -221,15 +229,27 @@ class Manifest:
     def _set_instructions(self, text: str | None) -> None:
         self._app.server.instructions = text
 
+    def _set_chat(self, system: str | None, allow: bool | list[str]) -> None:
+        self._app.chat.follow(self._home)
 
-def model_of(config: Config) -> LocalModel:
+    def _set_events(self, share: bool | list[str], keep: int) -> None:
+        events = self._app.events
+        events.log.keep = keep
+        if share:
+            events.share(*(("*",) if share is True else share))
+        else:
+            events.unshare()
+
+
+def model_of(config: Config, home: Home) -> LocalModel:
     """The language model that the settings name, or else the one at the usual address."""
     from .device.model import DEFAULT_URL, LocalModel
 
     url, key = config["model"], config["model_key"]
     # Others could see a password among the arguments of a program.
     password = fill_in(key) if key else os.environ.get("HALLWAY_MODEL_KEY", "")
-    return LocalModel(url if isinstance(url, str) else DEFAULT_URL, key=password)
+    address = url if isinstance(url, str) else DEFAULT_URL
+    return LocalModel(address, key=password, key_file=home.model_key)
 
 
 def _key(kind: str, options: dict[str, Any]) -> str:

@@ -544,8 +544,8 @@ class Bridging(ServerCase):
         for fd in (from_client, to_client):
             self.addCleanup(os.close, fd)
         self.addCleanup(self.end)
-        bridge = Bridge(self.connect, from_client, to_client)
-        self.ended = in_thread(bridge.run)
+        self.bridge = Bridge(self.connect, from_client, to_client)
+        self.ended = in_thread(self.bridge.run)
         self.is_over = False
         self.first = None
 
@@ -709,6 +709,7 @@ class NextServer(Bridging):
         server = self.first_server()
         self.is_there = False
         server.close()
+        wait_until(lambda: self.bridge._socket is None, what="the end of the first server")
         note = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"n": "x" * 300}}
         with mock.patch("hallway.background.bridge._MAX_WAITING", 1000):
             for _ in range(5):
@@ -723,7 +724,7 @@ class NextServer(Bridging):
         server = self.first_server()
         self.is_there = False
         server.close()
-        time.sleep(0.1)
+        wait_until(lambda: self.bridge._socket is None, what="the end of the first server")
         self.assertTrue(self.servers.empty())
         self.client.send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}})
         time.sleep(0.1)

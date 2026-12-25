@@ -1,19 +1,24 @@
 """Hallway together with the official Python SDK of the protocol.
 
-Skipped if that is not installed (``pip install mcp``). It needs far more
-memory than Hallway, so this is not meant to run on the phone.
+Both ways round: its client uses a Hallway server, and one of its servers is
+plugged into Hallway. Skipped if it is not installed (``pip install mcp``). It
+needs far more memory than Hallway, so this is not meant to run on the phone.
 """
 
 from __future__ import annotations
 
 import json
+import socket
+import subprocess
 import sys
 import unittest
 import warnings
 from base64 import b64decode
 
 from .conformance.server import build
-from .support import ROOT, TOKEN, ServerCase
+from .support import ROOT, TOKEN, ServerCase, wait_until
+from .test_06_background import free_port
+from .test_07_connectors import ConnectorCase
 
 try:
     import anyio
@@ -228,6 +233,139 @@ class OfficialClient(ServerCase):
             self.assertEqual(self.notes[0].params.uri, uri)
 
         self.with_client(use)
+
+
+SERVER = """
+import asyncio, sys
+from pydantic import BaseModel
+import mcp_types as types
+from mcp.server.mcpserver import Context, Image, MCPServer, UserMessage
+
+app = MCPServer("official", instructions="Use it well.")
+state = {"n": 0}
+
+class Point(BaseModel):
+    x: int
+    y: int
+
+class Answer(BaseModel):
+    city: str
+
+@app.tool()
+def corner(size: int) -> Point:
+    return Point(x=size, y=size)
+
+@app.tool()
+async def where(ctx: Context) -> str:
+    result = await ctx.elicit("Where do you live?", schema=Answer)
+    return f"{result.action}: {result.data.city}"
+
+@app.tool()
+async def work(steps: int, ctx: Context) -> str:
+    for number in range(steps):
+        await ctx.report_progress(number + 1, steps, f"step {number + 1}")
+        await asyncio.sleep(0.03)
+    return "ready"
+
+@app.tool()
+def broken() -> str:
+    raise RuntimeError("something is broken")
+
+@app.tool()
+def picture() -> Image:
+    return Image(data=b"PNG", format="png")
+
+@app.tool()
+async def bump(ctx: Context) -> str:
+    state["n"] += 1
+    await ctx.notify_resource_updated("state://n")
+    return str(state["n"])
+
+@app.resource("state://n")
+def n() -> str:
+    return str(state["n"])
+
+@app.resource("user://{name}/profile")
+def profile(name: str) -> dict:
+    return {"name": name}
+
+@app.prompt()
+def review(code: str) -> list:
+    return [UserMessage(f"Review this: {code}")]
+
+@app.completion()
+async def complete(ref, argument, context):
+    names = [name for name in ("ada", "bob", "alan") if name.startswith(argument.value)]
+    return types.Completion(values=names)
+
+if len(sys.argv) > 1:
+    app.run("streamable-http", port=int(sys.argv[1]), host="127.0.0.1")
+else:
+    app.run()
+"""
+
+
+@unittest.skipIf(Client is None, "the official SDK is not installed")
+class OfficialServer(ConnectorCase):
+    """Plugged into Hallway."""
+
+    def reach(self):
+        """All ways to reach it, with both protocols."""
+        for protocol in ("auto", "legacy"):
+            yield {"command": [sys.executable, "-c", SERVER], "protocol": protocol}
+        port = free_port()
+        process = subprocess.Popen(
+            [sys.executable, "-c", SERVER, str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        wait_until(lambda: self.listens(port), timeout=20, what="the server")
+        for protocol in ("auto", "legacy"):
+            yield {"url": f"http://127.0.0.1:{port}/mcp", "protocol": protocol}
+
+    def test_everything(self):
+        for settings in self.reach():
+            how = "url" if "url" in settings else "stdio", settings["protocol"]
+            with self.subTest(how):
+                app = self.app(start=False)
+                app.connectors.plug("sdk", settings)
+                app.start()
+                wait_until(lambda: "tools" in app.connectors.status()["sdk"]["offers"], timeout=20)
+                self.use(app, settings["protocol"] == "legacy")
+                app.stop()
+
+    def listens(self, port):
+        with socket.socket() as probe:
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    def use(self, app, is_legacy):
+        client = self.ask(
+            app, on_elicit=lambda _: {"action": "accept", "content": {"city": "Rome"}}
+        )
+        self.assertIn("sdk_corner", self.names(client))
+        result = client.call_tool("sdk_corner", {"size": 3})
+        self.assertEqual(result["structuredContent"], {"x": 3, "y": 3})
+        self.assertEqual(self.text(client, "sdk_picture"), "image")
+        self.assertIn("broken", self.complaint(client, "sdk_broken"))
+        steps = []
+        client.call_tool("sdk_work", {"steps": 3}, on_progress=lambda *step: steps.append(step))
+        self.assertEqual([step[0] for step in steps], [1, 2, 3])
+        if is_legacy:
+            self.assertEqual(self.text(client, "sdk_where"), "accept: Rome")
+        else:  # its own rule: such a question needs the older protocol
+            self.assertIn("elicitation/create", self.complaint(client, "sdk_where"))
+        [content] = client.read_resource("user://ada/profile")
+        self.assertEqual(json.loads(content["text"]), {"name": "ada"})
+        found = client.get_prompt("sdk_review", {"code": "x = 1"})
+        self.assertEqual(found["messages"][0]["content"]["text"], "Review this: x = 1")
+        ref = {"type": "ref/resource", "uri": "user://{name}/profile"}
+        self.assertEqual(client.complete(ref, "name", "a"), ["ada", "alan"])
+        if not is_legacy:
+            with client.listen(uris=["state://n"]) as changes:
+                self.text(client, "sdk_bump")
+                self.assertEqual(changes.get(timeout=5)[1]["uri"], "state://n")
 
 
 if __name__ == "__main__":

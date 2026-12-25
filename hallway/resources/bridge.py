@@ -14,6 +14,7 @@ import threading
 from ..errors import NotFound, RpcError, ToolError
 from ..kit.reply import as_block
 from ..kit.text import fit, fold
+from ..protocol import versions
 from ..registry.definitions import RESOURCE, TEMPLATE
 from ..registry.registry import Entry
 
@@ -32,6 +33,10 @@ _MAX_FOUND = 40
 #: Up to so many addresses, a model has to choose one of them.
 _MAX_ENUM = 20
 _READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+#: Another server that passes on the resources does not need these tools as well.
+_META = {versions.META_BRIDGE: True}
+#: What a note at the end of a list needs.
+_NOTE_CHARS = 100
 _SOURCE = "resource tools"
 
 
@@ -42,7 +47,7 @@ class ResourceTools:
 
     def __init__(self, resources: Resources, *, max_text: int = 20_000) -> None:
         """``max_text`` is how many characters a tool may return."""
-        self._room = max_text - 500  # for the note at the end
+        self._max_text = max_text
         self._resources = resources
         self._registry = resources.registry
         self._lock = threading.Lock()
@@ -117,6 +122,7 @@ class ResourceTools:
                     "additionalProperties": False,
                 },
                 "annotations": _READ_ONLY,
+                "_meta": _META,
             }
         ]
         if has_index or not is_complete:
@@ -131,6 +137,7 @@ class ResourceTools:
                         "additionalProperties": False,
                     },
                     "annotations": _READ_ONLY,
+                    "_meta": _META,
                 }
             )
         return definitions
@@ -172,7 +179,8 @@ class ResourceTools:
             line = _line(entry.key, entry.definition)
             if all(word in fold(line) for word in words):
                 lines.append(line)
-        text = fit(lines, _MAX_FOUND, self._room, "more. Search for words to find fewer.")
+        room = min(self._max_text, request.max_text) - _NOTE_CHARS
+        text = fit(lines, _MAX_FOUND, room, "more. Search for words to find fewer.")
         text = text or "Nothing found. Leave out the search to see everything."
         return {"content": [{"type": "text", "text": text}]}
 

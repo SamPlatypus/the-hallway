@@ -417,7 +417,7 @@ class Failures(RegistryCase):
                 return super().execute(statement, *parameters)
 
         path = self.file()
-        with mock.patch("sqlite3.connect", lambda *a, **k: connect(*a, factory=NoWal, **k)):
+        with mock.patch("sqlite3.connect", lambda *a, **k: connect(*a, **{**k, "factory": NoWal})):
             registry = self.registry(path)
             registry.publish("a", [tool()])
         self.assertTrue(registry.store.persistent)

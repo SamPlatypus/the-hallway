@@ -7,6 +7,7 @@ import sys
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from typing import Any
 
     from ..home import Home
@@ -46,10 +47,10 @@ def report(level: str, component: str, message: str) -> None:
         print(styled(message, "yellow", sys.stderr), file=sys.stderr)
 
 
-def tell_server(home: Home, *, quiet: bool = False) -> int:
+def tell_server(home: Home, *, quiet: bool = False, only: Collection[str] = ()) -> int:
     """Say what the server in the background makes of a new setting.
 
-    By asking, it also notices that there is one.
+    By asking, it also notices that there is one. ``only`` these problems matter.
     """
     from ..background import control
 
@@ -60,6 +61,8 @@ def tell_server(home: Home, *, quiet: bool = False) -> int:
         print("The server in the background starts again to use it.")
         return 0
     problems = facts["problems"]
+    if only:
+        problems = {name: problem for name, problem in problems.items() if name in only}
     for problem in problems.values():
         print(styled(f"The server in the background: {problem}", "red"))
     if not problems:

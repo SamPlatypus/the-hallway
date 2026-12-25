@@ -9,6 +9,7 @@ from ..errors import CannotAsk, RpcError, ToolError
 from ..kit import content
 from ..kit.inline import Shelf
 from ..protocol import jsonrpc
+from ..protocol.versions import META_MAX_TEXT
 from ..registry import listing
 from ..server import inner
 from ..throttle import ClientThrottle
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from ..server.inner import InnerRequest
 
 _log = log.get("tools")
+
+#: No client can ask for less text than this, since notes and errors need some, too.
+_MIN_MAX_TEXT = 500
 
 
 class Tools:
@@ -120,8 +124,13 @@ class Tools:
         if not isinstance(arguments, dict):
             raise RpcError(jsonrpc.INVALID_PARAMS, 'Invalid params: "arguments" must be an object')
         entry = self._find(name)
+        request.max_text = self.max_text
+        wanted = request.meta.get(META_MAX_TEXT)
+        if isinstance(wanted, (int, float)):
+            # The memory of the model is even smaller than usual.
+            request.max_text = max(_MIN_MAX_TEXT, min(self.max_text, int(wanted)))
         result = self._carry_out(entry, arguments, request, checks_rate=True)
-        return content.finish(result, request.protocol_version, self.max_text)
+        return content.finish(result, request.protocol_version, request.max_text)
 
     def _use(self, request: InnerRequest, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Call a tool on behalf of a prompt, a resource or another tool."""

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..errors import ToolError
-from ..kit.item import Item, finish, mark, snake_case
+from ..kit.item import Item, mark, snake_case
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -134,7 +134,7 @@ class Tool(Item):
             raise ToolError(f"An argument cannot be used: {exc}") from exc
         if parameters.context is not None:
             arguments[parameters.context] = context
-        value = finish(self.run(**arguments))
+        value = context._link.finish(self.run(**arguments))
         return to_result(value, structured=output is not None, with_data=context.wants_data)
 
 

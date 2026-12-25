@@ -59,7 +59,7 @@ class Field:
 class Parameters:
     """What a function accepts."""
 
-    __slots__ = ("_converters", "context", "names", "schema")
+    __slots__ = ("_converters", "context", "event", "names", "schema")
 
     def __init__(
         self,
@@ -67,6 +67,7 @@ class Parameters:
         converters: dict[str, Convert],
         names: dict[str, str],
         context: str | None,
+        event: str | None = None,
     ) -> None:
         self.schema = schema
         self._converters = converters
@@ -74,6 +75,8 @@ class Parameters:
         self.names = names
         #: The parameter that receives the :class:`~hallway.kit.context.Context`.
         self.context = context
+        #: The one that receives the :class:`~hallway.events.event.Event`.
+        self.event = event
 
     def convert(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Prepare validated JSON arguments for the call."""
@@ -84,8 +87,13 @@ class Parameters:
         return converted
 
 
-def parameters(function: Callable[..., Any], descriptions: dict[str, str]) -> Parameters:
-    """Analyse the signature of a function, method or callable object."""
+def parameters(
+    function: Callable[..., Any], descriptions: dict[str, str], *, has_event: bool = False
+) -> Parameters:
+    """Analyse the signature of a function, method or callable object.
+
+    ``has_event`` says that it is a handler, so that a parameter may be the event.
+    """
     if not hasattr(function, "__code__") and not hasattr(function, "__func__"):
         function = getattr(function, "__call__", function)  # noqa: B004
     plain = _unwrap(function)
@@ -105,17 +113,39 @@ def parameters(function: Callable[..., Any], descriptions: dict[str, str]) -> Pa
     if getattr(function, "__self__", None) is not None:
         names.pop(0)
     hints = _hints_of(plain)
+    wanted: dict[str, Any] = {}
+    context = event = None
+    for name in names:
+        hint = hints.get(name, typing.Any)
+        kind = getattr(hint, "__name__", "")
+        if name == "ctx" or kind == "Context":
+            context = name
+            continue
+        if has_event and (name == "event" or kind == "Event"):
+            event = name
+            continue
+        wanted[name] = hint
+    with_others = bool(code.co_flags & 0x08)  # has **kwargs
+    found = fields(wanted, defaults, descriptions, with_others=with_others)
+    found.context, found.event = context, event
+    return found
+
+
+def fields(
+    hints: dict[str, Any],
+    defaults: dict[str, Any],
+    descriptions: dict[str, str],
+    *,
+    what: str = "parameter",
+    with_others: bool = False,
+) -> Parameters:
+    """Analyse values that have names, by their type hints."""
     analysis = _Analysis()
     properties: dict[str, Any] = {}
     converters: dict[str, Convert] = {}
     renamed: dict[str, str] = {}
     required = []
-    context = None
-    for name in names:
-        hint = hints.get(name, typing.Any)
-        if name == "ctx" or getattr(hint, "__name__", "") == "Context":
-            context = name
-            continue
+    for name, hint in hints.items():
         # "from_" stands for "from", which Python does not allow as a name.
         public = name[:-1] if name.endswith("_") and keyword.iskeyword(name[:-1]) else name
         if public != name:
@@ -123,7 +153,7 @@ def parameters(function: Callable[..., Any], descriptions: dict[str, str]) -> Pa
         try:
             schema, convert = analysis.shape(hint)
         except HintError as exc:
-            raise HintError(f"parameter {name}: {exc}") from None
+            raise HintError(f"{what} {name}: {exc}") from None
         default: Any = defaults.get(name)
         if hasattr(type(default), "__members__"):  # an Enum
             default = default.value
@@ -143,11 +173,11 @@ def parameters(function: Callable[..., Any], descriptions: dict[str, str]) -> Pa
         result["properties"] = properties
     if required:
         result["required"] = required
-    if not code.co_flags & 0x08:  # without **kwargs
+    if not with_others:
         result["additionalProperties"] = False
     if analysis.definitions:
         result["$defs"] = analysis.definitions
-    return Parameters(result, converters, renamed, context)
+    return Parameters(result, converters, renamed, None)
 
 
 def result_schema(function: Callable[..., Any]) -> dict[str, Any] | None:

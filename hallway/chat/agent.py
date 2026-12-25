@@ -1,0 +1,554 @@
+"""The loop between a language model and the tools of a server.
+
+The model answers, or asks for a tool. Then the tool runs, the model gets the
+result, and answers or asks for the next one. Around this simple idea there is
+what makes it work with a small model on a phone:
+
+* It hears which files there are, because it would not think of looking.
+* A call that it repeats is not carried out again, unless something has changed
+  since. It has to answer instead. Its answers also have a limit, because a small
+  model sometimes does not find an end.
+* Old questions are forgotten when its memory is full, several at once, since it
+  has to read everything again each time the beginning changes.
+* Nothing at the beginning changes otherwise. What it has read, it need not read
+  again, and on a phone that is the slowest part. So what is always the same comes
+  first (who it is, the tools), and what is not (the date, the files) comes later.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+
+from ..device.model import TooLong
+from ..errors import CannotAsk, HallwayError, RpcError, ToolError
+from ..kit.content import clean, shorten
+from .form import Call, Native, Written
+from .kept import WORTH_SECONDS
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from typing import Any
+
+    from ..client import Client
+    from ..device.model import LocalModel
+    from ..server.cancel import CancelToken
+    from .form import Message, Reading, Tool
+    from .kept import Kept
+
+    #: Whether a tool may do what the model wants. A text says why not.
+    Confirm = Callable[[Call, Tool], bool | str]
+
+#: The kinds of steps.
+READING, TEXT, CALL, PROGRESS, RESULT, END = "reading", "text", "call", "progress", "result", "end"
+
+INTRODUCTION = "You are a helpful assistant on the user's phone."
+_RULES = """Rules:
+- Small talk, general knowledge, translations and texts: answer directly, without a tool.
+- Questions about the user's own files, notes, data and phone, the current time or a \
+calculation: use the tool that fits. Never guess such things.
+- If you do not know in which file something is, look for it with a tool. Do not ask the user \
+for a path.
+- After the result has arrived, answer the question with it in one or two sentences."""
+
+MAX_ROUNDS = 8
+#: How long an answer may be. A phone needs minutes to write that much.
+MAX_ANSWER_TOKENS = 2000
+#: How much of the context a result may fill, and how much stays free for the answer.
+_RESULT_SHARE = 0.3
+_MIN_RESULT = 800
+_ANSWER_SHARE = 0.2
+_FREE_TOKENS = 1500
+#: Few models can remember less than this. It is only used if a server does not say.
+_USUAL_CONTEXT = 4096
+#: A careful guess, which is corrected as soon as a conversation does not fit.
+_BYTES_PER_TOKEN = 3.3
+_IMAGE_BYTES = 1000
+#: How many files the model hears about.
+_MAX_FILES = 40
+#: Of how many conversations it is known how they began.
+_MAX_SITUATIONS = 16
+#: A tool may take long, and may ask the user. The server knows better when to give up.
+_TOOL_SECONDS = 3600.0
+
+
+class Step:
+    """Something that happens on the way to the answer. ``kind`` says what:
+
+    ``reading``
+        The model reads. ``done`` of ``total`` tokens are finished.
+    ``text``
+        The next piece of the answer is ``text``.
+    ``call``
+        The model uses a tool: ``call.name`` with ``call.arguments``.
+    ``progress``
+        The tool of ``call`` reports how far it is: ``done``, ``total``, ``text``.
+    ``result``
+        The tool of ``call`` is finished. ``text`` is what the model gets, and
+        ``failed`` says whether that is an error.
+    ``end``
+        The answer is complete, or cut off if ``text`` is ``length``.
+    """
+
+    __slots__ = ("call", "done", "failed", "kind", "text", "total")
+
+    def __init__(
+        self,
+        kind: str,
+        text: str = "",
+        *,
+        call: Call | None = None,
+        done: float = 0,
+        total: float | None = None,
+        failed: bool = False,
+    ) -> None:
+        self.kind = kind
+        self.text = text
+        self.call = call
+        self.done = done
+        self.total = total
+        self.failed = failed
+
+    def __repr__(self) -> str:
+        return f"<Step {self.kind} {self.call or ''}{self.text[:60]!r}>"
+
+
+class Agent:
+    """Lets a model answer with the tools of a server.
+
+    ``client`` is connected to the server. ``system`` tells the model who it is.
+    ``only`` are the names of the tools that it may use. ``confirm`` is asked
+    before a tool changes something. ``options`` are more settings for the model,
+    such as ``temperature``. ``others`` are tools that somebody else carries out:
+    if the model wants to use one, the answer ends with the call.
+
+    ::
+
+        with app, app.client() as client:
+            agent = Agent(LocalModel(), client)
+            print(agent.ask("How full is my battery?"))
+    """
+
+    def __init__(
+        self,
+        model: LocalModel,
+        client: Client,
+        *,
+        system: str = "",
+        only: Iterable[str] | None = None,
+        confirm: Confirm | None = None,
+        max_rounds: int = MAX_ROUNDS,
+        options: dict[str, Any] | None = None,
+        others: Sequence[Tool] = (),
+        situations: dict[tuple[str, ...], str] | None = None,
+    ) -> None:
+        self.model = model
+        self.client = client
+        self.system = system or INTRODUCTION
+        self.only = None if only is None else set(only)
+        self.confirm = confirm
+        self.max_rounds = max_rounds
+        self.options = {
+            "temperature": 0.3,
+            "max_tokens": MAX_ANSWER_TOKENS,
+            **(options or {}),
+        }
+        self.others = list(others)
+        #: How many tokens the model has read for the last answer, and written.
+        self.usage = (0, 0)
+        #: What was said with :meth:`ask`.
+        self.messages: list[Message] = []
+        self._facts: dict[str, Any] | None = None
+        self._situations = {} if situations is None else situations
+        self._form: Native | Written = Written()
+        self._kept: Kept | None = None
+        self._bytes_per_token = _BYTES_PER_TOKEN
+
+    # -- what the model hears first ---------------------------------------
+
+    def facts(self) -> dict[str, Any]:
+        """What the server of the model says about it. See ``LocalModel.about``."""
+        if self._facts is None:
+            self._facts = facts = self.model.about()
+            # With our own template it reads the same either way, but only our own
+            # grammar keeps a small model to the names of tools that exist.
+            self._form = Native() if facts.get("tools") and not facts.get("ours") else Written()
+        return self._facts
+
+    def tools(self) -> list[Tool]:
+        """The tools that the model may use."""
+        found = self.client.list_tools() if self.only != set() else []
+        names = {tool["name"] for tool in self.others}
+        found = [tool for tool in found if self.only is None or tool["name"] in self.only]
+        return [*(tool for tool in found if tool["name"] not in names), *self.others]
+
+    def opening(self) -> str:
+        """What the model hears first in every conversation. The tools come after that."""
+        return "\n".join(filter(None, [self.system, self.client.instructions]))
+
+    def _situation(self, tools: Sequence[Tool], messages: Sequence[Message]) -> str:
+        """What :meth:`situation` said when this conversation began.
+
+        A new list of files would mean that the model has to read the whole
+        conversation again. So it hears about new files only from tools.
+        """
+        first = next((m.get("content") for m in messages if m["role"] == "user"), "")
+        key = (time.strftime("%x"), json.dumps(first), *(tool["name"] for tool in tools))
+        known = self._situations.get(key)
+        if known is None:
+            while len(self._situations) >= _MAX_SITUATIONS:
+                self._situations.pop(next(iter(self._situations)))
+            self._situations[key] = known = self.situation(tools)
+        return known
+
+    def situation(self, tools: Sequence[Tool]) -> str:
+        """What the model hears before the first question."""
+        parts = [f"Today is {time.strftime('%A, %B %d, %Y')}."]
+        if any(tool["name"] == "read_file" for tool in tools):
+            # Small models ask for the path of a file instead of looking for it.
+            files = self._files()
+            if files:
+                parts.append(f"The user has these files: {files}")
+        return "\n".join(parts)
+
+    def _files(self) -> str:
+        """The names of the files that changed last."""
+        try:
+            found = self.client.list_resources()
+        except HallwayError:
+            return ""
+        files = [
+            each
+            for each in found
+            if each["uri"].startswith("file:") and each.get("mimeType") != "inode/directory"
+        ]
+        files.sort(key=lambda file: str((file.get("annotations") or {}).get("lastModified")))
+        names = sorted(file["name"] for file in files[-_MAX_FILES:])
+        more = f", and {len(files) - len(names)} more" if len(files) > len(names) else ""
+        return ", ".join(names) + more
+
+    def prepare(
+        self, *, kept: Kept | None = None, cancel: CancelToken | None = None
+    ) -> Iterator[Step]:
+        """Let the model read what comes before every question.
+
+        That takes longer than the answer on many phones. It can happen while the
+        user is still typing. The steps say how far it is. With ``kept`` it has to
+        read about the tools only once, and not again after every start of
+        llama-server, or whenever somebody else has used the model.
+        """
+        if kept is not None:
+            yield from self.recall(kept, cancel)
+        self.facts()
+        question: Message = {"role": "user", "content": "Hello"}
+        yield from _progress(self._chat(self.tools(), [question], True, cancel, max_tokens=1))
+
+    def recall(self, kept: Kept, cancel: CancelToken | None = None) -> Iterator[Step]:
+        """Let the model know what is the same in every conversation.
+
+        It comes from a file, or the model reads it and there is a file afterwards.
+        """
+        self.facts()
+        tools = self.tools()
+        self._kept = kept
+        texts = []
+        for word in ("Anything", "Something else"):
+            question: Message = {"role": "user", "content": word}
+            request = self._form.request(
+                self.opening(), tools, [question], situation=word, rules=_RULES
+            )
+            try:
+                answer = self.model.post("/apply-template", request)
+            except ToolError:
+                return  # this is not llama-server
+            texts.append(str(answer.get("prompt", "")))
+        beginning = os.path.commonprefix(texts)
+        if not beginning or kept.recall(beginning):
+            return
+        started = time.monotonic()
+        request = {"prompt": beginning, "n_predict": 0, "id_slot": 0}
+        yield from _progress(self.model.stream("/completion", request, cancel=cancel))
+        if time.monotonic() - started > WORTH_SECONDS:
+            kept.keep(beginning)
+
+    # -- answering --------------------------------------------------------
+
+    def ask(self, question: str, *, cancel: CancelToken | None = None) -> str:
+        """Ask something, and wait for the whole answer. It remembers what was said."""
+        self.messages.append({"role": "user", "content": question})
+        steps = self.run(self.messages, cancel=cancel)
+        return "".join(step.text for step in steps if step.kind == TEXT)
+
+    def run(self, messages: list[Message], *, cancel: CancelToken | None = None) -> Iterator[Step]:
+        """Answer the last of the ``messages``, step by step.
+
+        They are in the form of OpenAI: each has a ``role`` and ``content``. What
+        the model says and what the tools return is added to them. Raises
+        :class:`~hallway.errors.ToolError` if the model cannot answer.
+        """
+        self.facts()
+        tools = self.tools()
+        by_name = {tool["name"]: tool for tool in tools}
+        others = {tool["name"] for tool in self.others}
+        rounds = 0
+        known: list[Call] = []  # whose results have not changed since
+        before = ""
+        read = written = 0
+        while True:
+            may_call = rounds < self.max_rounds
+            reading = self._form.reading()
+            for event in self._chat(tools, messages, may_call, cancel):
+                progress = event.get("prompt_progress")
+                if progress:
+                    yield _reading(progress)
+                text = reading.take(event)
+                if text:
+                    yield Step(TEXT, before + text)
+                    before = ""
+                if reading.is_complete:
+                    break
+            text = reading.finish()
+            if text:
+                yield Step(TEXT, before + text)
+                before = ""
+            if reading.text:
+                before = "\n\n"  # if it goes on after a tool
+            read, written = reading.read, written + reading.written
+            self.usage = (read, written)
+            if reading.reason is None:
+                raise ToolError("The language model has stopped in the middle of its answer.")
+            wanted = reading.calls if may_call else []
+            calls = [call for i, call in enumerate(wanted) if call not in known + wanted[:i]]
+            if wanted and not calls:
+                # It would go on like this. Without this call in its memory, and
+                # without another tool, it says what it knows.
+                rounds = self.max_rounds
+                continue
+            messages.append(_spoken(reading, calls, len(messages)))
+            if not calls:
+                yield Step(END, reading.reason)
+                return
+            if any(call.name in others for call in calls):
+                yield Step(END, "tool_calls")
+                return
+            rounds += 1
+            for call in calls:
+                tool = by_name.get(call.name)
+                if tool and not (tool.get("annotations") or {}).get("readOnlyHint"):
+                    known = []
+                known.append(call)
+                yield Step(CALL, call=call)
+                yield from self._use(call, tool, messages, cancel)
+
+    def _use(
+        self,
+        call: Call,
+        tool: Tool | None,
+        messages: list[Message],
+        cancel: CancelToken | None,
+    ) -> Iterator[Step]:
+        """Carry out a call and add its result to the conversation."""
+        refusal = self._refusal(call, tool)
+        if refusal:
+            result = {"content": [{"type": "text", "text": refusal}], "isError": True}
+        else:
+            result = {}
+            for step in self._call(call, cancel):
+                if isinstance(step, Step):
+                    yield step
+                else:
+                    result = step
+        content = self._content(result)
+        messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+        text = content if isinstance(content, str) else content[0]["text"]
+        yield Step(RESULT, text, call=call, failed=bool(result.get("isError")))
+
+    def _refusal(self, call: Call, tool: Tool | None) -> str:
+        """Why a tool must not be used. Empty if it may."""
+        if tool is None:
+            return f"There is no tool {call.name}."
+        if self.confirm is None or (tool.get("annotations") or {}).get("readOnlyHint"):
+            return ""
+        answer = self.confirm(call, tool)
+        if isinstance(answer, str):
+            return answer
+        return "" if answer else "The user does not want this. Nothing was done."
+
+    def _call(self, call: Call, cancel: CancelToken | None) -> Iterator[Step | dict[str, Any]]:
+        """Yields what a tool reports, and at the end its result."""
+        arrived: queue.SimpleQueue[Any] = queue.SimpleQueue()
+
+        def progress(done: float, total: float | None, message: str | None) -> None:
+            arrived.put(Step(PROGRESS, message or "", call=call, done=done, total=total))
+
+        def work() -> None:
+            try:
+                arrived.put(
+                    self.client.call_tool(
+                        call.name,
+                        call.arguments,
+                        max_text=self.result_room(),
+                        on_progress=progress,
+                        cancel=cancel,
+                        timeout=_TOOL_SECONDS,
+                    )
+                )
+            except BaseException as exc:
+                arrived.put(exc)
+
+        # The tool runs on another thread, so that its reports can be passed on.
+        threading.Thread(target=work, name="tool of the chat", daemon=True).start()
+        while True:
+            item = arrived.get()
+            if isinstance(item, (RpcError, CannotAsk)):
+                item = {"content": [{"type": "text", "text": str(item)}], "isError": True}
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+            if not isinstance(item, Step):
+                return
+
+    def _content(self, result: dict[str, Any]) -> Any:
+        """A result as the content of a message."""
+        texts, images = [], []
+        for block in result.get("content") or ():
+            if block["type"] == "text":
+                texts.append(block["text"])
+            elif block["type"] == "image" and self.facts().get("images"):
+                url = f"data:{block['mimeType']};base64,{block['data']}"
+                images.append({"type": "image_url", "image_url": {"url": url}})
+            elif block["type"] == "resource_link":
+                texts.append(f"{block['name']}: {block['uri']}")
+            elif "text" in (block.get("resource") or {}):
+                texts.append(block["resource"]["text"])
+            else:
+                texts.append(f"[Something of the type {block['type']}, which you cannot see]")
+        # A server of another kind does not know about the limit.
+        text = shorten(clean("\n".join(texts)), self.result_room()) or "[no text]"
+        return [{"type": "text", "text": text}, *images] if images else text
+
+    # -- making it fit ----------------------------------------------------
+
+    def _room(self) -> int:
+        """How many tokens the model can remember."""
+        return int(self.facts().get("context") or _USUAL_CONTEXT)
+
+    def result_room(self) -> int:
+        """How many characters the result of a tool may have."""
+        return max(_MIN_RESULT, int(self._room() * _RESULT_SHARE * self._bytes_per_token))
+
+    def _chat(
+        self,
+        tools: Sequence[Tool],
+        messages: Sequence[Message],
+        may_call: bool,
+        cancel: CancelToken | None,
+        **options: Any,
+    ) -> Iterator[dict[str, Any]]:
+        """Send what fits into the memory of the model."""
+        opening = self.opening()
+        if self._kept is not None:
+            self._kept.recover()
+
+        def write(chosen: Sequence[Message], situation: str) -> dict[str, Any]:
+            return self._form.request(
+                opening, tools, chosen, situation=situation, rules=_RULES, may_call=may_call
+            )
+
+        for attempt in range(4):
+            empty = write([], self._situation(tools, messages))
+            size = _size(empty.get("messages")) + _size(empty.get("tools"))
+            tokens = self._room() * (1 - _ANSWER_SHARE)
+            tokens = max(tokens, self._room() - _FREE_TOKENS)
+            recent = _recent(messages, int(tokens * self._bytes_per_token) - size)
+            request = write(recent, self._situation(tools, recent))
+            try:
+                request = {**self.options, **request, **options}
+                yield from self.model.chat(request, cancel=cancel)
+                if self._kept is not None:
+                    self._kept.note()
+                return
+            except TooLong as exc:
+                if attempt == 3 or not exc.tokens:
+                    raise
+                # Now it is known how many tokens so many bytes really are.
+                sent = _size(request.get("messages")) + _size(request.get("tools"))
+                measured = sent / exc.tokens
+                self._bytes_per_token = min(measured, self._bytes_per_token) * 0.9
+                messages = _shorter(messages) if attempt else messages
+
+
+def _progress(events: Iterable[dict[str, Any]]) -> Iterator[Step]:
+    for event in events:
+        progress = event.get("prompt_progress")
+        if progress:
+            yield _reading(progress)
+
+
+def _reading(progress: dict[str, Any]) -> Step:
+    return Step(READING, done=progress.get("processed", 0), total=progress.get("total", 0))
+
+
+def _spoken(reading: Reading, calls: list[Call], number: int) -> Message:
+    message: Message = {"role": "assistant", "content": reading.text}
+    if calls:
+        for index, call in enumerate(calls):
+            call.id = call.id or f"call_{number}_{index}"
+        message["tool_calls"] = [call.to_dict() for call in calls]
+    return message
+
+
+def _size(value: Any) -> int:
+    """How many bytes a model has to read, more or less."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return len(value.encode("utf-8", "replace"))
+    if isinstance(value, list):
+        return sum(_size(item) for item in value)
+    if isinstance(value, dict):
+        if value.get("type") in ("image_url", "input_audio"):
+            return _IMAGE_BYTES
+        return sum(len(key) + _size(item) + 4 for key, item in value.items())
+    return len(json.dumps(value))
+
+
+def _recent(messages: Sequence[Message], room: int) -> list[Message]:
+    """The part of a conversation for which there is room.
+
+    Whole questions are left out, the oldest first. This happens rarely, but then
+    half of the room gets free. The same conversation always leads to the same
+    result, and one more question seldom to another, so that the model has to
+    read little.
+    """
+    turns: list[list[Message]] = []
+    for message in messages:
+        if message["role"] == "user" or not turns:
+            turns.append([])
+        turns[-1].append(message)
+    first = 0
+    size = 0
+    sizes = [_size(turn) for turn in turns]
+    for index, one in enumerate(sizes):
+        size += one
+        if size > room:
+            while first < index and size > room // 2:
+                size -= sizes[first]
+                first += 1
+    return [message for turn in turns[first:] for message in turn]
+
+
+def _shorter(messages: Sequence[Message]) -> list[Message]:
+    """The last question with half as long results, if there is no other way."""
+    last = max(i for i, message in enumerate(messages) if message["role"] == "user")
+    found = []
+    for message in messages[last:]:
+        content = message.get("content")
+        if message["role"] == "tool" and isinstance(content, str):
+            message = {**message, "content": shorten(content, len(content) // 2)}  # noqa: PLW2901
+        found.append(message)
+    return found

@@ -16,16 +16,22 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from typing import Any
 
+    from ..aio import AsyncClient
     from ..server.cancel import CancelToken
+    from ..server.clock import Clock
     from ..server.core import Server
 
     Progress = Callable[[float, float | None, str | None], object]
     Answer = Callable[[dict[str, Any]], dict[str, Any]]
+    #: Gets a result that asks for input. Returns what the next request needs.
+    OnInput = Callable[[dict[str, Any]], dict[str, Any]]
 
 _log = log.get("client")
 
 #: A server that keeps asking for input is given up on after this many rounds.
 MAX_ROUNDS = 10
+#: How often to look at a clock that may stand still.
+_LOOK_SECONDS = 0.05
 _NOT_CONNECTED = "the client is not connected; call connect() or use it in a with statement"
 
 
@@ -36,8 +42,11 @@ class ClientError(HallwayError):
     that the server itself reports are :class:`~hallway.errors.RpcError`.
     """
 
-    #: The HTTP status, if the server refused the request with nothing else.
+    #: The HTTP status, if the server refused the request with nothing else, and 0 if
+    #: the connection broke before there was an answer.
     status: int | None = None
+    #: The server cannot have seen the request. So it is safe to send it again.
+    unsent = False
 
 
 class _Call:
@@ -55,6 +64,19 @@ class _Call:
             self.reply = reply
             self.done.set()
 
+    def wait(self, seconds: float, clock: Clock | None) -> bool:
+        """Returns False if the time is up before there is an answer."""
+        if clock is None:
+            return self.done.wait(seconds)
+        limit = clock.now() + seconds
+        while not self.done.is_set():
+            # The clock may stand still in the meantime, so this may need several rounds.
+            left = limit - clock.now()
+            if left <= 0:
+                return False
+            self.done.wait(max(left, _LOOK_SECONDS))
+        return True
+
 
 class Client:
     """Talks to one MCP server. Use it as a context manager.
@@ -68,6 +90,9 @@ class Client:
 
     Both protocol eras are supported: the client asks for ``server/discover``
     first and falls back to the ``initialize`` handshake for older servers.
+
+    In an application with an event loop, write ``async with Client.stdio(...) as
+    client`` and await the methods: see :mod:`hallway.aio`.
     """
 
     def __init__(
@@ -84,7 +109,9 @@ class Client:
         roots: Sequence[dict[str, Any]] | None = None,
         on_log: Callable[[dict[str, Any]], object] | None = None,
         on_change: Callable[[str, dict[str, Any]], object] | None = None,
+        on_lost: Callable[[str], object] | None = None,
         log_level: str | None = None,
+        discover_seconds: float = 20.0,
     ) -> None:
         """
         ``protocol`` is ``"auto"``, ``"modern"``, ``"legacy"`` or an exact
@@ -92,19 +119,24 @@ class Client:
         them open a page, and ``on_sample`` lets a model answer. Without them,
         the server is told that this client cannot do that.
         ``on_change(method, params)`` receives change notifications from legacy
-        servers; for modern ones use :meth:`listen`.
+        servers; for modern ones use :meth:`listen`. ``on_lost(problem)`` is called
+        if the connection breaks, or can no longer report changes. A server that has not
+        answered ``server/discover`` after ``discover_seconds`` is taken for a legacy one.
         """
         self._link = link
         self._name = name
         self._version = version
         self._timeout = timeout
         self._protocol = protocol
+        self._discover_seconds = discover_seconds
         self._on_elicit = on_elicit
         self._on_url = on_url
         self._on_sample = on_sample
         self._roots = list(roots) if roots is not None else None
         self._on_log = on_log
         self._on_change = on_change
+        self._on_lost = on_lost
+        self._is_closing = False
         self._log_level = log_level
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -118,8 +150,12 @@ class Client:
         self.server_info: dict[str, Any] = {}
         self.capabilities: dict[str, Any] = {}
         self.instructions: str | None = None
+        #: What else the server has said about itself, under ``_meta``.
+        self.server_meta: dict[str, Any] = {}
         link.on_message = self._receive
         link.on_closed = self._link_closed
+        link.on_quiet = self._lost
+        link.is_waiting = self._is_waiting
 
     # -- ways to reach a server ------------------------------------------
 
@@ -170,6 +206,16 @@ class Client:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    async def __aenter__(self) -> AsyncClient:
+        from ..aio import AsyncClient
+
+        self._async = AsyncClient(self)
+        await self._async.connect()
+        return self._async
+
+    async def __aexit__(self, *_: object) -> None:
+        await self._async.close()
+
     def connect(self) -> Client:
         """Open the connection and agree on a protocol version."""
         if self._closed is not _NOT_CONNECTED:
@@ -188,10 +234,16 @@ class Client:
         return self
 
     def close(self) -> None:
+        self._is_closing = True
         if self._closed is None:
             for subscription in list(self._subscriptions.values()):
                 subscription.close()
         self._link.close()
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the server can be reached, as far as is known without asking."""
+        return self._closed is None
 
     def _negotiate(self) -> None:
         wanted = self._protocol
@@ -203,7 +255,8 @@ class Client:
         elif wanted not in ("auto", "modern"):
             raise ClientError(f"unknown protocol version {wanted!r}")
         try:
-            found = self.request("server/discover", {}, timeout=min(self._timeout, 20.0))
+            limit = min(self._timeout, self._discover_seconds)
+            found = self.request("server/discover", {}, timeout=limit)
         except RpcError as exc:
             if exc.code == jsonrpc.UNSUPPORTED_PROTOCOL_VERSION:
                 data = exc.data if isinstance(exc.data, dict) else {}
@@ -232,7 +285,8 @@ class Client:
             return
         self.capabilities = found.get("capabilities") or {}
         self.instructions = found.get("instructions")
-        self.server_info = (found.get("_meta") or {}).get(versions.META_SERVER_INFO) or {}
+        self.server_meta = versions.raw_meta(found)
+        self.server_info = self.server_meta.get(versions.META_SERVER_INFO) or {}
         self._link.negotiated(self.protocol_version, legacy=False)
 
     def _initialize(self, version: str) -> None:
@@ -250,6 +304,7 @@ class Client:
         self.capabilities = answer.get("capabilities") or {}
         self.instructions = answer.get("instructions")
         self.server_info = answer.get("serverInfo") or {}
+        self.server_meta = versions.raw_meta(answer)
         self._link.negotiated(agreed, legacy=True)
         self.notify("notifications/initialized")
         if self._log_level is not None and "logging" in self.capabilities:
@@ -277,6 +332,9 @@ class Client:
         timeout: float | None = None,
         on_progress: Progress | None = None,
         cancel: CancelToken | None = None,
+        clock: Clock | None = None,
+        on_input: OnInput | None = None,
+        capabilities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a request and return its result.
 
@@ -284,17 +342,30 @@ class Client:
         error, and :class:`ClientError` if it does not answer in time. If the
         server needs input, the handlers given to the client are asked and the
         request is repeated.
+
+        The last three are for those who pass on requests: ``clock`` measures the
+        time, ``on_input`` finds the answers for this request in its own way, and
+        ``capabilities`` says to a modern server what can be asked.
         """
         extra: dict[str, Any] = {}
         for _round in range(MAX_ROUNDS):
             result = self._request_once(
-                method, {**(params or {}), **extra}, timeout, on_progress, cancel
+                method,
+                {**(params or {}), **extra},
+                timeout,
+                on_progress,
+                cancel,
+                clock=clock,
+                capabilities=capabilities,
             )
             kind = result.get("resultType", "complete")
             if kind == "complete":
                 return result
             if kind != "input_required":
                 raise ClientError(f"the server sent an unknown kind of result: {kind!r}")
+            if on_input is not None:
+                extra = on_input(result)
+                continue
             requests = result.get("inputRequests") or {}
             extra = {"inputResponses": {key: self._answer(req) for key, req in requests.items()}}
             if not requests:
@@ -310,22 +381,31 @@ class Client:
         timeout: float | None,
         on_progress: Progress | None,
         cancel: CancelToken | None,
+        *,
+        clock: Clock | None = None,
+        capabilities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         request_id = next(self._ids)
         call = _Call(on_progress)
         key = jsonrpc.id_key(request_id)
         with self._lock:
             if self._closed is not None:
-                raise ClientError(self._closed)
+                raise _unsent(self._closed)
             self._calls[key] = call
         limit = self._timeout if timeout is None else timeout
-        remove = cancel.on_cancel(lambda: self._give_up(request_id)) if cancel else None
+        remove = None
         try:
             try:
-                self._send(self._build(request_id, method, params, on_progress is not None))
+                progress = on_progress is not None
+                self._send(self._build(request_id, method, params, progress, capabilities))
             except TransportError as exc:
-                raise ClientError(self._closed or str(exc)) from exc
-            if not call.done.wait(limit):
+                raise _unsent(self._closed or str(exc)) from exc
+            if cancel is not None:
+                # Not any earlier: a server ignores the end of what it does not know yet.
+                remove = cancel.on_cancel(lambda: self._give_up(request_id))
+            if not call.wait(limit, clock):
                 self._give_up(request_id)
                 raise ClientError(f"{method} was not answered within {limit:g} s")
         finally:
@@ -345,13 +425,20 @@ class Client:
         return result
 
     def _build(
-        self, request_id: str | int, method: str, params: dict[str, Any], progress: bool
+        self,
+        request_id: str | int,
+        method: str,
+        params: dict[str, Any],
+        progress: bool,
+        capabilities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         meta = dict(params.get("_meta") or {})
         if self.era == versions.MODERN:
+            if capabilities is None:
+                capabilities = self._own_capabilities()
             meta[versions.META_PROTOCOL_VERSION] = self.protocol_version
             meta[versions.META_CLIENT_INFO] = {"name": self._name, "version": self._version}
-            meta[versions.META_CLIENT_CAPABILITIES] = self._own_capabilities()
+            meta[versions.META_CLIENT_CAPABILITIES] = capabilities
             if self._log_level is not None:
                 meta[versions.META_LOG_LEVEL] = self._log_level
         if progress:
@@ -411,10 +498,20 @@ class Client:
         return usable
 
     def call_tool(
-        self, name: str, arguments: Mapping[str, Any] | None = None, **options: Any
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        max_text: int | None = None,
+        **options: Any,
     ) -> dict[str, Any]:
-        """Run a tool. Check ``isError`` in the result: tools report problems there."""
-        params = {"name": name, "arguments": dict(arguments or {})}
+        """Run a tool. Check ``isError`` in the result: tools report problems there.
+
+        ``max_text`` tells a Hallway server for how many characters there is room.
+        """
+        params: dict[str, Any] = {"name": name, "arguments": dict(arguments or {})}
+        if max_text is not None:
+            params["_meta"] = {versions.META_MAX_TEXT: max_text}
         try:
             return self.request("tools/call", params, **options)
         except RpcError as exc:
@@ -472,8 +569,15 @@ class Client:
         resources: bool = False,
         uris: Iterable[str] = (),
         timeout: float | None = None,
+        on_event: Callable[[str, dict[str, Any]], object] | None = None,
+        on_end: Callable[[Exception | None], object] | None = None,
     ) -> Subscription:
-        """Subscribe to changes (modern servers only)."""
+        """Subscribe to changes (modern servers only).
+
+        With ``on_event(method, params)``, nobody has to wait for them. It runs on
+        the thread of the connection, so it must be quick and must not use the client.
+        The same is true for ``on_end``, which learns why the subscription has ended.
+        """
         if self.era != versions.MODERN:
             raise ClientError("this server is too old for subscriptions/listen; use on_change")
         wanted: dict[str, Any] = {}
@@ -486,7 +590,7 @@ class Client:
         uris = list(uris)
         if uris:
             wanted["resourceSubscriptions"] = uris
-        subscription = Subscription(self, f"listen-{next(self._ids)}")
+        subscription = Subscription(self, f"listen-{next(self._ids)}", on_event, on_end)
         with self._lock:
             if self._closed is not None:
                 raise ClientError(self._closed)
@@ -614,9 +718,19 @@ class Client:
             subscriptions = list(self._subscriptions.values())
             self._subscriptions.clear()
         for (_, request_id), call in calls:
-            call.finish(transport_failure(request_id, reason))
+            call.finish(transport_failure(request_id, reason, 0))
         for subscription in subscriptions:
             subscription._end(ClientError(reason))
+        self._lost(reason)
+
+    def _is_waiting(self, request_id: str | int) -> bool:
+        with self._lock:
+            call = self._calls.get(jsonrpc.id_key(request_id))
+        return call is not None and not call.done.is_set()
+
+    def _lost(self, problem: str) -> None:
+        if self._on_lost is not None and not self._is_closing:
+            self._guard(self._on_lost, problem)
 
 
 class Subscription:
@@ -627,8 +741,16 @@ class Subscription:
     raises :class:`ClientError` if it was lost.
     """
 
-    def __init__(self, client: Client, request_id: str) -> None:
+    def __init__(
+        self,
+        client: Client,
+        request_id: str,
+        on_event: Callable[[str, dict[str, Any]], object] | None = None,
+        on_end: Callable[[Exception | None], object] | None = None,
+    ) -> None:
         self.id = request_id
+        self._on_event = on_event
+        self._on_end = on_end
         #: The part of the request that the server agreed to.
         self.honored: dict[str, Any] = {}
         self.closed = False
@@ -651,6 +773,8 @@ class Subscription:
             honored = params.get("notifications")
             self.honored = honored if isinstance(honored, dict) else {}
             self._open.set()
+        elif self._on_event is not None:
+            self._client._guard(self._on_event, method, params)
         else:
             with self._news:
                 self._events.append((method, params))
@@ -658,10 +782,14 @@ class Subscription:
 
     def _end(self, error: Exception | None) -> None:
         with self._news:
+            if self.closed:
+                return
             self.closed = True
             self.error = error
             self._news.notify_all()
         self._open.set()
+        if self._on_end is not None:
+            self._client._guard(self._on_end, error)
 
     def get(self, timeout: float | None = None) -> tuple[str, dict[str, Any]] | None:
         """The next event, or ``None`` on timeout or after the end."""
@@ -691,6 +819,12 @@ class Subscription:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+def _unsent(problem: str) -> ClientError:
+    error = ClientError(problem)
+    error.unsent = True
+    return error
 
 
 def _to_error(error: Any) -> RpcError | ClientError:

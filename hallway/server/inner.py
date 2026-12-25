@@ -28,6 +28,10 @@ RESOURCE = "resource"  # ReadResourceResult
 TOOL = "tool"  # CallToolResult
 PROMPT = "prompt"  # GetPromptResult
 MODEL = "model"  # CreateMessageResult
+EVENT = "event"  # {"id": ...}
+
+#: The method by which the event bus calls handlers. No client can use it.
+HANDLE_EVENT = "hallway/event"
 
 #: How many things may use each other in a row. Each may need a process.
 MAX_DEPTH = 3
@@ -38,14 +42,16 @@ MAX_USES = 200
 class InnerRequest(RequestContext):
     """The request of a client, as seen by what is used while handling it."""
 
-    __slots__ = ("_outer", "depth", "harmless", "number")
+    __slots__ = ("_outer", "by", "depth", "harmless", "number")
 
-    def __init__(self, outer: RequestContext, *, harmless: bool) -> None:
+    def __init__(self, outer: RequestContext, *, harmless: bool, by: str = "") -> None:
         for name in RequestContext.__slots__:
             setattr(self, name, getattr(outer, name))
         #: Only what the client has asked for reports its progress.
         self.progress_token = None
         self._outer = outer
+        #: Who wants to use something: the name of a plugin or of the application.
+        self.by = by
         self.depth = 1
         #: Whether nothing may be changed.
         self.harmless = harmless
@@ -80,11 +86,12 @@ def use(
     arguments: dict[str, Any],
     *,
     harmless: bool = False,
+    by: str = "",
 ) -> dict[str, Any]:
     """Use something on behalf of a client. Returns the result as JSON.
 
-    ``harmless`` says that whoever wants to use it must not change anything.
-    Raises :class:`ToolError` if it is impossible or fails.
+    ``harmless`` says that whoever wants to use it must not change anything, and
+    ``by`` is their name. Raises :class:`ToolError` if it is impossible or fails.
     """
     request.cancel.raise_if_cancelled()
     offer = request.server.offers.get(kind)
@@ -92,7 +99,7 @@ def use(
         return _generate(request, offer, key, arguments)
     if offer is None:
         raise ToolError(f"This server offers no {kind}s.")
-    inner = InnerRequest(request, harmless=harmless)
+    inner = InnerRequest(request, harmless=harmless, by=by)
     if inner.depth > MAX_DEPTH:
         raise ToolError(f"{key} cannot be used, because too many others already use each other.")
     if inner.number > MAX_USES:
@@ -113,14 +120,33 @@ def _generate(
     """
     if offer is None:
         raise CannotAsk("This needs a language model, but there is none.", "sampling")
-    if isinstance(request, InnerRequest):
-        key = f"{request.number}.{key}"
-    answer = interact.known_answers(request).get(key) if request.modern else None
+    answer = recall(request, key)
     if answer is None:
         request.clock.pause()
         try:
             answer = offer(request, key, params)
         finally:
             request.clock.resume()
-        request.answers[key] = answer
+        remember(request, key, answer)
     return answer
+
+
+def remember(request: RequestContext, key: str, value: dict[str, Any]) -> None:
+    """Keep something for the case that the client has to repeat the request.
+
+    It travels through the hands of the client, so it cannot be a secret.
+    """
+    request.answers[_full_key(request, key)] = value
+
+
+def recall(request: RequestContext, key: str) -> dict[str, Any] | None:
+    """What :func:`remember` has kept, now or in an earlier round of the request."""
+    key = _full_key(request, key)
+    found = request.answers.get(key)
+    if found is None and request.modern:
+        found = interact.known_answers(request).get(key)
+    return found
+
+
+def _full_key(request: RequestContext, key: str) -> str:
+    return f"{request.number}.{key}" if isinstance(request, InnerRequest) else key

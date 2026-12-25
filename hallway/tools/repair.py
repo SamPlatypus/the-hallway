@@ -54,7 +54,7 @@ def _fix(value: Any, schema: Any, root: Object, depth: int) -> Any:
         return _fix(value, target, root, depth + 1)
     if isinstance(schema.get("enum"), list):
         return _choose(value, schema["enum"])
-    types = _types(schema)
+    types = types_of(schema)
     if types and not any(_is(value, name) for name in types):
         value = _convert(value, types)
     if isinstance(value, dict) and isinstance(schema.get("properties"), dict):
@@ -89,7 +89,7 @@ def _is_empty(item: Any, schema: Any) -> bool:
     """Whether a value stands for "not given" in an optional parameter."""
     if not isinstance(schema, dict):
         return False
-    types = _types(schema)
+    types = types_of(schema)
     if item is None:
         return bool(types) and "null" not in types
     nothing = isinstance(item, str) and item.strip().lower() in _NOTHING
@@ -99,14 +99,15 @@ def _is_empty(item: Any, schema: Any) -> bool:
     return nothing and bool(types) and "string" not in types and "null" not in types
 
 
-def _types(schema: Object) -> list[str]:
+def types_of(schema: Object) -> list[str]:
+    """The types that a value may have. Empty if everything is allowed."""
     types = schema.get("type")
     if isinstance(types, str):
         return [types]
     if isinstance(types, list):
         return [name for name in types if isinstance(name, str)]
     if isinstance(schema.get("anyOf"), list):
-        found = [_types(choice) for choice in schema["anyOf"] if isinstance(choice, dict)]
+        found = [types_of(choice) for choice in schema["anyOf"] if isinstance(choice, dict)]
         return [name for names in found for name in names] if all(found) else []
     return []
 

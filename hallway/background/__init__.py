@@ -8,6 +8,7 @@
     background.status()["pid"]
     with background.client() as client:
         client.call_tool("now")
+    background.refresh("lamp")    # have it look again what this connector offers
     background.stop()
 
 Every function takes the ``home`` of the server, usually ``~/.hallway``. The
@@ -25,14 +26,16 @@ if TYPE_CHECKING:
     from typing import Any
 
     from ..home import Home
-    from .control import client, restart, start, status, stop
+    from .control import client, refresh, restart, start, status, stop
 
-__all__ = ["client", "restart", "start", "status", "stop"]
+__all__ = ["client", "refresh", "restart", "start", "status", "stop"]
 
 #: The method that tells how the server is. Only for programs of the same user.
 STATUS = "hallway/status"
 #: The method that makes it start again.
 RESTART = "hallway/restart"
+#: The method that makes it ask a connector what it offers now.
+REFRESH = "hallway/refresh"
 #: The number of the pipe on which a server says that it is running.
 READY_VARIABLE = "HALLWAY_READY_FD"
 

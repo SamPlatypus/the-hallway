@@ -24,7 +24,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             from .background import connect_to
 
             return connect_to(given[2] if len(given) == 3 else None)
-        options = _parser().parse_args(_with_values(given))
+        # Whatever comes behind -- is for another program.
+        has_more = given[:1] in (["llama"], ["plug"]) and "--" in given
+        cut = given.index("--") if has_more else len(given)
+        options = _parser().parse_args(_with_values(given[:cut]))
+        options.more = given[cut + 1 :]
         if options.log:
             log.configure(options.log)
         code: int = options.run(options)
@@ -162,7 +166,7 @@ def _parser() -> argparse.ArgumentParser:
         help="also look that often whether Android has ended it (at least 15)",
     )
 
-    new = command("new", "develop:new", "Start a plugin or a prompt from a template.")
+    new = command("new", "develop:new", "Start a plugin, a prompt or a connector from a template.")
     new.add_argument("name", nargs="?", help="what it is called, such as read_note")
     new.add_argument("--template", "-t", default="basic", help="which one (without a name: a list)")
     new.add_argument("--test", action="store_true", help="also write a test")
@@ -170,7 +174,7 @@ def _parser() -> argparse.ArgumentParser:
     check = command(
         "check",
         "check:check",
-        "Load plugins and prompts, and point out what could be better.",
+        "Load plugins, prompts and connectors, and point out what could be better.",
         shares=True,
     )
     check.add_argument("names", nargs="*", metavar="NAME", help="names or files (default: all)")
@@ -207,6 +211,65 @@ def _parser() -> argparse.ArgumentParser:
     )
     prompt.add_argument("--raw", action="store_true", help="show the whole result as JSON")
 
+    chat = command(
+        "chat", "chat:chat", "Talk with the language model, which uses the tools.", shares=True
+    )
+    chat.add_argument("question", nargs="*", help="answer only this (default: a conversation)")
+    chat.add_argument(
+        "--model",
+        metavar="URL",
+        nargs="?",
+        const="",
+        help="where the language model is (default: http://127.0.0.1:8080)",
+    )
+    chat.add_argument("--system", metavar="TEXT", help="who the model is")
+    chat.add_argument("--only", metavar="TOOL,TOOL", help="which tools it may use")
+    chat.add_argument(
+        "--voice", action="store_true", help="speak and listen, with the app Termux:API"
+    )
+    chat.add_argument("--once", action="store_true", help="with --voice: end after one question")
+
+    llama = command("llama", "llama:llama", "Start llama.cpp with a model that can use the tools.")
+    llama.add_argument(
+        "model", nargs="?", help="a .gguf file, or a part of its name (default: the last one)"
+    )
+    llama.add_argument("--chat", action="store_true", help="talk with it here, and end it then")
+    llama.add_argument(
+        "--port", metavar="PORT", type=int, help="where it can be reached (default: 8080)"
+    )
+    llama.add_argument(
+        "--context", metavar="TOKENS", type=int, help="how much it can remember (default: 8192)"
+    )
+    llama.add_argument(
+        "--no-tools", action="store_true", help="no tools and no key for its page in the browser"
+    )
+    llama.add_argument(
+        "--print", action="store_true", help="only show how llama-server would be started"
+    )
+    llama.usage = "hallway llama [MODEL] [options] [-- more options for llama-server]"
+
+    emit = command("emit", "events:emit", "Tell plugins and apps that something has happened.")
+    emit.add_argument("event", metavar="EVENT", help="what has happened, such as door.open")
+    emit.add_argument("data", nargs="*", metavar="NAME=VALUE", help="facts about it")
+    emit.add_argument("--json", metavar="OBJECT", help="the facts as a JSON object")
+    emit.add_argument("--source", metavar="NAME", default="shell", help="who says so")
+    emit.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="if no server is running: leave it to the next one instead of doing it here",
+    )
+
+    events = command("events", "events:events", "Show what has happened.")
+    events.add_argument("names", nargs="*", metavar="EVENT", help="only these, such as lamp.*")
+    events.add_argument("--follow", "-f", action="store_true", help="wait for more")
+    events.add_argument(
+        "--limit", "-n", metavar="N", type=int, default=20, help="how many (default: 20)"
+    )
+    events.add_argument("--json", action="store_true", help="show each as a line of JSON")
+    events.add_argument(
+        "--handlers", action="store_true", help="show the functions that wait for events"
+    )
+
     share = command(
         "share", "settings:share", "Share a folder, a database or more, for good.", shares=True
     )
@@ -219,6 +282,31 @@ def _parser() -> argparse.ArgumentParser:
     )
     unshare = command("unshare", "settings:unshare", "Do not share something any more.")
     unshare.add_argument("names", nargs="+", metavar="NAME")
+
+    plug = command(
+        "plug",
+        "plug:plug",
+        "Plug in another MCP server, a program, a web service, the phone or a clock.",
+    )
+    plug.add_argument("name", nargs="?", metavar="NAME", help="what to call it (without: a list)")
+    plug.add_argument(
+        "settings",
+        nargs="*",
+        metavar="NAME=VALUE",
+        help="settings, or an address, or the kind of connector if the name does not say it",
+    )
+    plug.add_argument("--about", metavar="KIND", help="show the settings of a kind")
+    plug.add_argument(
+        "--json",
+        metavar="TEXT",
+        nargs="?",
+        const="-",
+        help="take over what is meant for the settings of another program: mcpServers",
+    )
+    plug.add_argument("--anyway", action="store_true", help="also if it does not work right now")
+    plug.usage = "hallway plug [NAME] [ADDRESS | KIND] [NAME=VALUE ...] [-- COMMAND ...]"
+    unplug = command("unplug", "plug:unplug", "Unplug something.")
+    unplug.add_argument("names", nargs="+", metavar="NAME")
 
     config = command("config", "settings:config", "Show or change the settings.")
     config.add_argument("key", nargs="?", metavar="NAME", help="such as limits.timeout")
@@ -238,7 +326,9 @@ def _parser() -> argparse.ArgumentParser:
     enable = command("enable", "develop:enable", "Offer something again.")
     disable = command("disable", "develop:disable", "Hide something from clients.")
     for switch in (enable, disable):
-        switch.add_argument("name", help="a tool, a prompt, or the address of a resource")
+        switch.add_argument(
+            "name", help="a tool, a prompt, a handler, or the address of a resource"
+        )
     return parser
 
 

@@ -16,13 +16,13 @@ nothing to do.
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 
 from .. import log
 from ..errors import ToolError
 from . import facts
+from .cores import economical_cores
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -40,7 +40,6 @@ BATTERY_SECONDS = 300.0
 #: How far it must be on the good side again, so that the state does not change
 #: all the time: percentage points, and degrees.
 _MARGIN = 3.0
-_CORES = "/sys/devices/system/cpu"
 
 
 class Governor:
@@ -188,24 +187,3 @@ def check_battery(needed: float, name: str) -> None:
             f"The battery is at {percent:.0f} %, and {name} needs at least {needed:.0f} %. "
             "Charge the phone first."
         )
-
-
-def economical_cores() -> tuple[int, ...]:
-    """The cores that need the least energy. Empty if all are alike.
-
-    The processors of phones have slow and fast ones. Android may forbid this
-    app some of them, and says so here.
-    """
-    try:
-        allowed = os.sched_getaffinity(0)
-        speeds = {core: _top_speed(core) for core in allowed}
-    except (OSError, ValueError, AttributeError):
-        return ()
-    slowest = min(speeds.values())
-    chosen = tuple(sorted(core for core, speed in speeds.items() if speed == slowest))
-    return chosen if len(chosen) < len(speeds) else ()
-
-
-def _top_speed(core: int) -> int:
-    with open(f"{_CORES}/cpu{core}/cpufreq/cpuinfo_max_freq", encoding="ascii") as file:
-        return int(file.read())

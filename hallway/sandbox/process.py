@@ -26,6 +26,7 @@ from ..errors import (
     ToolError,
 )
 from ..kit.failure import duration
+from ..kit.inline import plugin_name
 from ..server import inner
 from ..transport.framing import LineSplitter
 
@@ -264,7 +265,8 @@ class Process:
             else:
                 kind, key, arguments = event["use"]
                 self.plugin.needs.check_use(kind, key, self.label)
-                answer = inner.use(request, kind, key, arguments, harmless=message["harmless"])
+                harmless, by = message["harmless"], plugin_name(self.label)
+                answer = inner.use(request, kind, key, arguments, harmless=harmless, by=by)
                 reply = {"answer": answer}
         except NoAnswer as exc:
             reply = {"refused": exc.message}

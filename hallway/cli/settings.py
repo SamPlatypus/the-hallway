@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 _WHAT = {"folder": "", "database": "database", "api": "web service", "phone": ""}
 
 
-def _open(options: argparse.Namespace) -> tuple[Home, Config]:
+def open_settings(options: argparse.Namespace) -> tuple[Home, Config]:
     home = Home(options.home)
     home.create()
     return home, Config.read(home.config)
@@ -31,7 +31,7 @@ def _open(options: argparse.Namespace) -> tuple[Home, Config]:
 
 
 def share(options: argparse.Namespace) -> int:
-    home, config = _open(options)
+    home, config = open_settings(options)
     for given in options.paths:
         _, path = sharing.split(given)
         if path.lower().startswith(("http://", "https://")):
@@ -106,7 +106,7 @@ def _line(shared: Any) -> str:
 
 
 def unshare(options: argparse.Namespace) -> int:
-    home, config = _open(options)
+    home, config = open_settings(options)
     for name in options.names:
         if not config.remove(name):
             known = [each.name or each.options.get("path", "") for each in _shared(options)]
@@ -127,7 +127,7 @@ def _shared(options: argparse.Namespace) -> list[Any]:
 
 
 def config(options: argparse.Namespace) -> int:
-    home, settings = _open(options)
+    home, settings = open_settings(options)
     key, value = options.key, options.value
     if key is None:
         return _show_all(home, settings)

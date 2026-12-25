@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import threading
 
@@ -37,6 +38,11 @@ def transport_failure(
     return jsonrpc.error(request_id, exc)
 
 
+def said_by_system(exc: BaseException) -> str:
+    """The text of an error without its number, such as ``Connection refused``."""
+    return (isinstance(exc, OSError) and exc.strerror) or str(exc)
+
+
 class Link:
     """A two-way connection to a server.
 
@@ -49,6 +55,10 @@ class Link:
 
     on_message: Callable[[bytes], object]
     on_closed: Callable[[str], object]
+    #: The server cannot send messages on its own any more, only answers.
+    on_quiet: Callable[[str], object]
+    #: Whether somebody still wants to have the answer to a request.
+    is_waiting: Callable[[str | int], bool]
 
     def open(self) -> None:
         raise NotImplementedError
@@ -111,13 +121,23 @@ class StdioLink(_StreamLink):
         cwd: str | None = None,
         stderr: int | IO[Any] | None = None,
         exit_seconds: float = 5.0,
+        inherit: Mapping[str, str] | None = None,
+        own_session: bool = False,
     ) -> None:
+        """``env`` is added to the environment of this process, or to ``inherit``.
+
+        In a session of its own, everything that the program has started ends with
+        it. In return, Ctrl+C in a terminal does not reach it.
+        """
         super().__init__()
         self.command = list(command)
-        self._env = {**os.environ, **env} if env else None
+        self._env = None
+        if env or inherit is not None:
+            self._env = {**(os.environ if inherit is None else inherit), **(env or {})}
         self._cwd = cwd
         self._stderr = stderr
         self._exit_seconds = exit_seconds
+        self._own_session = own_session
         self.process: subprocess.Popen[bytes] | None = None
 
     def open(self) -> None:
@@ -130,9 +150,10 @@ class StdioLink(_StreamLink):
                 env=self._env,
                 cwd=self._cwd,
                 bufsize=0,
+                start_new_session=self._own_session,
             )
         except OSError as exc:
-            raise TransportError(f"cannot start {self.command[0]}: {exc}") from exc
+            raise TransportError(f"cannot start {self.command[0]}: {said_by_system(exc)}") from exc
         stdout = self.process.stdout
         assert stdout is not None
         fd = stdout.fileno()
@@ -161,16 +182,28 @@ class StdioLink(_StreamLink):
             process.stdin.close()  # asks the server to exit
         except OSError:
             pass
-        for escalate in (process.terminate, process.kill, None):
+        for number in (signal.SIGTERM, signal.SIGKILL, None):
             try:
                 process.wait(self._exit_seconds)
                 break
             except subprocess.TimeoutExpired:
-                if escalate is not None:
-                    escalate()
+                if number is not None:
+                    self._signal(number)
+        if self._own_session:
+            self._signal(signal.SIGKILL)  # what it has started and not ended itself
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(1.0)
         process.stdout.close()
+
+    def _signal(self, number: int) -> None:
+        assert self.process is not None
+        try:
+            if self._own_session:
+                os.killpg(self.process.pid, number)
+            else:
+                self.process.send_signal(number)
+        except (ProcessLookupError, PermissionError):
+            pass  # nobody is left
 
 
 class UnixLink(_StreamLink):
@@ -189,7 +222,8 @@ class UnixLink(_StreamLink):
             sock.connect(self.path)
         except OSError as exc:
             sock.close()
-            raise TransportError(f"no server is listening on {self.path}: {exc}") from exc
+            problem = said_by_system(exc)
+            raise TransportError(f"no server is listening on {self.path}: {problem}") from exc
         self._sock = sock
         self._start_reading(lambda: sock.recv(65536))
 
@@ -231,12 +265,18 @@ class MemoryLink(Link):
 
     def open(self) -> None:
         from ..server.connection import Connection
+        from ..server.lifecycle import CREATED, FAILED, STOPPED
         from ..transport.stdio import StreamSink
+
+        if self._server.state in (CREATED, STOPPED, FAILED):
+            # It would never answer. Over a wire, there would be nobody at all.
+            raise TransportError("the server is not running. Start it first, or use: with app:")
 
         self._sink = StreamSink(self._outbox)
         self._connection = Connection(
             self._server, name="memory", principal=self._principal, standalone=self._sink
         )
+        self._connection.on_close = self._outbox.close
         self._thread = threading.Thread(target=self._deliver, name="hallway-client", daemon=True)
         self._thread.start()
 
@@ -256,6 +296,5 @@ class MemoryLink(Link):
 
     def close(self) -> None:
         self._connection.close()
-        self._outbox.close()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(1.0)

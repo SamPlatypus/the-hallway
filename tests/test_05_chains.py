@@ -26,31 +26,43 @@ from .support import ServerCase, in_thread, wait_until
 class FakeModel:
     """Speaks the part of llama-server's protocol that matters here."""
 
-    def __init__(self):
+    def __init__(self, port=0):
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def do_GET(self):
-                status, page = outer.pages.get(self.path, (404, {}))
+                page = outer.pages.get(self.path, (404, {}))
+                self.show(page(None) if callable(page) else page)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((self.path, dict(self.headers), body))
+                page = outer.pages.get(self.path)
+                if page is not None:
+                    self.show(page(body) if callable(page) else page)
+                elif self.path in ("/apply-template", "/tokenize") or "/slots/" in self.path:
+                    outer.requests.pop()
+                    self.show((404, {}))  # as from other servers than llama.cpp
+                else:
+                    outer.answer(self, body)
+
+            def show(self, found):
+                status, page = found
                 data = page if isinstance(page, bytes) else json.dumps(page).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                outer.requests.append((self.path, dict(self.headers), body))
-                outer.answer(self, body)
-
             def log_message(self, *_):
                 pass
 
         #: What it was asked: path, headers and body.
         self.requests = []
-        #: What else it offers: by path, a status and what it answers.
+        #: What else it offers: by path, a status and what it answers. Or a function
+        #: that gets the body and returns both.
         self.pages = {}
         #: What it says, one after the other. The last one is repeated.
         self.answers = ["Hello"]
@@ -59,7 +71,9 @@ class FakeModel:
         self.status = None
         self.finish = "stop"
         self.noticed = threading.Event()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        #: How many answers are complete.
+        self.finished = 0
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.02,))
@@ -77,7 +91,7 @@ class FakeModel:
         return [body["messages"][-1]["content"] for _, _, body in self.requests]
 
     def answer(self, handler, body):
-        if body["messages"][-1]["content"] == "silence":
+        if "messages" in body and body["messages"][-1]["content"] == "silence":
             self.pause.wait(5)
             return
         if self.status is not None:
@@ -88,6 +102,7 @@ class FakeModel:
             handler.end_headers()
             handler.wfile.write(data)
             return
+        # A list is what a model with tools says, as pieces for the client.
         text = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream")
@@ -108,6 +123,10 @@ class FakeModel:
         try:
             send({"choices": [], "prompt_progress": {"processed": 3, "total": 9}})
             send(piece(None))
+            if isinstance(text, list):
+                for delta in text:
+                    send({"choices": [{"delta": delta, "finish_reason": None}]})
+                text = ""
             words = text.split(" ")
             for number, word in enumerate(words):
                 send(piece(word if number == len(words) - 1 else word + " "))
@@ -118,6 +137,7 @@ class FakeModel:
             if self.finish is not None:
                 send(piece("", self.finish))
                 send("[DONE]")
+            self.finished += 1
         except OSError:
             self.noticed.set()  # nobody listens any more
         handler.close_connection = True
@@ -209,6 +229,22 @@ class Models(ModelCase):
         fake.finish = "length"
         self.assertEqual(model.generate(question("x"))["stopReason"], "maxTokens")
 
+    def test_a_key_in_a_file(self):
+        """The file is read each time, because ``hallway llama`` may write it later."""
+        fake = self.model()
+        path = os.path.join(self.tempdir(), "key")
+        model = LocalModel(fake.url, key_file=path)
+        for text, expected in (("one\n", "Bearer one"), ("two", "Bearer two"), (None, None)):
+            with self.subTest(text):
+                if text is None:
+                    os.remove(path)
+                else:
+                    with open(path, "w", encoding="utf-8") as file:
+                        file.write(text)
+                model.generate(question("x"))
+                self.assertEqual(fake.requests[-1][1].get("Authorization"), expected)
+        self.assertNotIn(path, repr(model))
+
     def test_pictures_and_sounds(self):
         fake = self.model()
         content = [
@@ -274,7 +310,7 @@ class Models(ModelCase):
         fake = self.model()
         url = fake.url
         fake.stop()
-        with self.assertRaisesRegex(CannotAsk, f"no language model at {url}. Is it running"):
+        with self.assertRaisesRegex(CannotAsk, f"no language model at {url}. Start it with"):
             LocalModel(url).generate(question("x"))
         with self.assertRaisesRegex(ToolError, "is in the internet"):
             LocalModel("http://93.184.216.34:80").generate(question("x"))

@@ -15,7 +15,7 @@ from .. import log
 from ..errors import LifecycleError, RpcError
 from ..protocol import jsonrpc
 from . import definitions
-from .definitions import KINDS, DefinitionError
+from .definitions import CHANGING, KINDS, DefinitionError
 from .store import Store
 
 TYPE_CHECKING = False
@@ -44,6 +44,9 @@ _log = log.get("registry")
 _DISABLED = "disabled/"
 #: When to try again if the server is too busy to look at a changed file.
 _RETRY_SECONDS = 1.0
+#: How long to wait for another thread that is looking for changes. Usually it
+#: takes less than a thousandth of a second, but it may be loading a plugin.
+_PATIENCE_SECONDS = 0.1
 
 
 class Entry:
@@ -77,7 +80,8 @@ class Entry:
         self.extra = extra or {}
         #: What carries out the work. Not stored.
         self.target = target
-        self.key: str = ""
+        #: Identifies it among the definitions of its kind.
+        self.key: str = str(definition.get(KINDS[kind].key, "")) if kind in KINDS else ""
         self.source: str = ""
         self.revision = 0
         self.version = ""
@@ -101,7 +105,7 @@ class Entry:
     def is_harmless(self) -> bool:
         """Whether using it changes nothing. Tools have to say so themselves."""
         hints = self.definition.get("annotations") or {}
-        return self.kind != "tool" or hints.get("readOnlyHint") is True
+        return self.kind not in CHANGING or hints.get("readOnlyHint") is True
 
     def _adopt(self, record: Record) -> None:
         self.key = record.key
@@ -148,6 +152,7 @@ class Registry:
         self.store = Store(path)
         self._lock = threading.RLock()
         self._refreshing = threading.Lock()
+        self._refreshing_thread: int | None = None
         self._refresh_again = False
         self._sources: dict[str, Source] = {}
         self._disabled: frozenset[str] = frozenset()
@@ -333,14 +338,20 @@ class Registry:
         """Notice what has changed on disk or by another process.
 
         Called before every use, so it has to be quick when nothing changed. If
-        another thread is at it already, this returns at once and the current
-        state is used, so that a slow plugin cannot block the others.
+        another thread is at it already, this only waits a moment for it. Then
+        the current state is used, so that a slow plugin cannot block the others.
 
         ``force`` makes sure that changes up to now are found, now or by the
         thread that is at it.
         """
         self._refresh_again = self._refresh_again or force
-        while self._refreshing.acquire(blocking=False):
+        this_thread = threading.get_ident()
+        if self._refreshing_thread == this_thread:
+            return  # what is being looked at makes use of the registry itself
+        patience = _PATIENCE_SECONDS
+        while self._refreshing.acquire(timeout=patience):
+            patience = 0.0
+            self._refreshing_thread = this_thread
             try:
                 force, self._refresh_again = self._refresh_again, False
                 if self._is_open and self.store.changed_elsewhere():
@@ -348,6 +359,7 @@ class Registry:
                 for folder in self._folders:
                     folder.check(self, force=force)
             finally:
+                self._refreshing_thread = None
                 self._refreshing.release()
             if not self._refresh_again:
                 break

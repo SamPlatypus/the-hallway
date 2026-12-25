@@ -30,6 +30,9 @@ MAX_RESULTS = 15
 #: Lines that are shown from each file, and the length of one.
 MAX_LINES = 3
 MAX_LINE_CHARS = 160
+#: If only one file fits and it is not longer than this, all of it is shown.
+#: Small models often take a search for the answer and do not read the file.
+MAX_WHOLE_CHARS = 1500
 #: Larger files are not read, but still found by their names.
 MAX_BYTES = 1_000_000
 SECONDS = 8.0
@@ -98,8 +101,8 @@ def search(places: list[tuple[SharedFolder, str]], text: str, ctx: Context, room
                 if count > files.MAX_WALKED or time.monotonic() - started > SECONDS:
                     note = f"[Only the first {count} files were searched.]"
                     break
-            name = fold(files.readable(folder.relative(full)))
-            in_name = [word in name for word in words]
+            name = _joined(fold(files.readable(folder.relative(full))))
+            in_name = [_joined(word) in name for word in words]
             counts, length = _count(full, status.st_size, words)
             if any(counts) or any(in_name):
                 found.append(_Found(folder, full, status.st_mtime, counts, in_name, length))
@@ -117,14 +120,37 @@ def search(places: list[tuple[SharedFolder, str]], text: str, ctx: Context, room
     best = found[0]
     has_all = all(map(max, best.counts, best.in_name))
     heading = "" if has_all else "No file contains all of these words. The closest:"
-    results = fit(blocks, MAX_RESULTS, room, "more. Use more words to find fewer.")
     lines = [[line.partition(": ")[2] for line in block.split("\n")[1:]] for block in blocks]
+    if len(good) == 1 and 0 < best.length <= MAX_WHOLE_CHARS:
+        whole = (_read(best.path) or "").strip()
+        blocks = [f"{blocks[0].splitlines()[0]}\nAll of its text:\n{whole}"]
+    results = fit(blocks, MAX_RESULTS, room, "more. Use more words to find fewer.")
     data = [
         {**facts, "lines": lines[index]}
         for index, file in enumerate(shown)
         if (facts := files.facts(file.folder, file.path)) is not None
     ]
     return Reply("\n".join(filter(None, [heading, results, note])), data=data)
+
+
+def _joined(text: str) -> str:
+    """The same for "to-do list", "todo_list" and "To Do List"."""
+    return text.replace("-", "").replace("_", "").replace(" ", "")
+
+
+def _occurrences(text: str, words: list[str]) -> list[int]:
+    """How often a folded text contains each word, however it uses hyphens."""
+    found = []
+    joined = None
+    for word in words:
+        count = text.count(word)
+        if "-" in word.strip("-"):  # "to-do" is also "todo" and "to do"
+            count += text.count(word.replace("-", "")) + text.count(word.replace("-", " "))
+        elif not count and "-" in text:  # and "wifi" is also "Wi-Fi"
+            joined = text.replace("-", "") if joined is None else joined
+            count = joined.count(word)
+        found.append(count)
+    return found
 
 
 def _count(path: str, size: int, words: list[str]) -> tuple[list[int], int]:
@@ -140,13 +166,11 @@ def _count(path: str, size: int, words: list[str]) -> tuple[list[int], int]:
         return nothing, 0
     if data.isascii() and b"\0" not in data:
         # Much faster than the general way, and most files are like this.
-        data = data.lower()
-        return [data.count(word.encode()) for word in words], len(data)
-    text = mime.decode(data)
-    if text is None:
-        return nothing, 0
-    text = fold(text)
-    return [text.count(word) for word in words], len(text)
+        text: str | None = data.lower().decode("ascii")
+    else:
+        text = mime.decode(data)
+        text = None if text is None else fold(text)
+    return (nothing, 0) if text is None else (_occurrences(text, words), len(text))
 
 
 def _weigh(found: list[_Found], total: int, words: list[str]) -> list[float]:
@@ -169,17 +193,12 @@ def _describe(file: _Found, words: list[str], weights: list[float]) -> str:
     """The name of a file and the lines that fit best."""
     day = time.strftime("%Y-%m-%d", time.localtime(file.changed))
     lines = [f"{file.folder.label(file.path)}  ({day})"]
-    if not any(file.counts):
-        return lines[0]
-    try:
-        with open(file.path, "rb") as opened:
-            text = mime.decode(opened.read(MAX_BYTES)) or ""
-    except OSError:
-        return lines[0]
+    text = _read(file.path) if any(file.counts) else None
     ranked = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate((text or "").splitlines(), 1):
         folded = fold(line)
-        score = sum(weight for word, weight in zip(words, weights, strict=True) if word in folded)
+        counts = _occurrences(folded, words)
+        score = sum(weight for count, weight in zip(counts, weights, strict=True) if count)
         if score:
             ranked.append((-score, number, line, folded))
     ranked.sort()
@@ -188,13 +207,21 @@ def _describe(file: _Found, words: list[str], weights: list[float]) -> str:
     return "\n".join(lines)
 
 
+def _read(path: str) -> str | None:
+    try:
+        with open(path, "rb") as file:
+            return mime.decode(file.read(MAX_BYTES))
+    except OSError:
+        return None
+
+
 def _cut(line: str, folded: str, words: list[str]) -> str:
     """The part of a long line that contains the first word."""
     line = line.strip()
     if len(line) <= MAX_LINE_CHARS:
         return line
     # Folding hardly ever changes the length, so this is precise enough.
-    first = min(at for word in words if (at := folded.find(word)) >= 0)
+    first = min((at for word in words if (at := folded.find(word)) >= 0), default=0)
     start = max(0, min(first - MAX_LINE_CHARS // 3, len(line) - MAX_LINE_CHARS))
     end = start + MAX_LINE_CHARS
     return ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")

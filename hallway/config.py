@@ -101,6 +101,13 @@ SETTINGS = _group(
                 "url",
             ),
         },
+        "connectors": {
+            "type": "object",
+            "description": "What is plugged in, by name: other MCP servers, programs, web "
+            "services, the phone. See: hallway plug",
+            "default": {},
+            "additionalProperties": {"type": "object"},
+        },
         "phone": {
             "type": ["boolean", "array"],
             "items": {"type": "string"},
@@ -115,6 +122,36 @@ SETTINGS = _group(
             "default": False,
         },
         "model_key": _text("The password of the model. $NAME takes it from a variable"),
+        "ask_by_notification": _switch(
+            "Whether the question of a tool becomes a notification if the app in use cannot "
+            "show it",
+            True,
+        ),
+        "chat": _group(
+            "What a model may do in a chat with the user",
+            {
+                "system": _text("Who the model is, such as: You are a friendly pirate"),
+                "allow": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "string"},
+                    "description": "Tools that it may use without asking, although they change "
+                    "something. on: all of them",
+                    "default": False,
+                },
+            },
+        ),
+        "events": _group(
+            "What happens on the phone",
+            {
+                "share": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "string"},
+                    "description": "Events that clients may see, such as lamp.*. on: all of them",
+                    "default": False,
+                },
+                "keep": _number("How many events are remembered", 1000, 10),
+            },
+        ),
         "plugins": _several("More folders with plugins", {"type": "string"}),
         "prompts": _several("More folders with prompts", {"type": "string"}),
         "builtin": _switch("Whether to offer the tools now and calculate", True),
@@ -244,7 +281,7 @@ class Config:
     def set(self, key: str, value: Any) -> None:
         """Change a setting. A text becomes whatever the setting needs."""
         if isinstance(value, str):
-            value = _parse(value, describe(key))
+            value = parse(value, describe(key))
         self._change(key, value)
 
     def reset(self, key: str) -> None:
@@ -323,6 +360,24 @@ class Config:
             return True
         return False
 
+    # -- what is plugged in ------------------------------------------------
+
+    def plug(self, name: str, settings: dict[str, Any]) -> None:
+        """Set up a connector, in place of another one with this name."""
+        short: Any = settings or True
+        if [*settings] == ["use"] or ([*settings] == ["url"] and "://" in settings["url"]):
+            [short] = settings.values()
+        self._change("connectors", {**self.values.get("connectors", {}), name: short})
+
+    def unplug(self, name: str) -> bool:
+        """Take a connector away. False if there is none with this name."""
+        known = self.values.get("connectors", {})
+        if name not in known:
+            return False
+        others = {key: value for key, value in known.items() if key != name}
+        self._change("connectors", others or None)
+        return True
+
 
 def _names(entry: Any) -> set[str]:
     """What a person may call a folder or a database."""
@@ -379,7 +434,18 @@ def _complete(values: Any) -> Any:
         full["apis"] = {
             name: {"url": api} if isinstance(api, str) else api for name, api in apis.items()
         }
+    connectors = full.get("connectors")
+    if isinstance(connectors, dict):
+        full["connectors"] = {name: _connector(each) for name, each in connectors.items()}
     return full
+
+
+def _connector(settings: Any) -> Any:
+    if isinstance(settings, bool):
+        return {} if settings else {"disabled": True}
+    if isinstance(settings, str):
+        return {"url" if "://" in settings else "use": settings}
+    return settings
 
 
 def _unknown(value: Any, schema: dict[str, Any], start: str = "") -> Iterator[str]:
@@ -400,15 +466,15 @@ def _unknown(value: Any, schema: dict[str, Any], start: str = "") -> Iterator[st
             yield f"{start}{name}"
 
 
-def _parse(text: str, schema: dict[str, Any]) -> Any:
+def parse(text: str, schema: dict[str, Any]) -> Any:
     """What a person means who writes ``off``, ``8765`` or ``clipboard,location``."""
-    kinds = schema.get("type", ())
+    from .tools.repair import repair, types_of
+
+    kinds = types_of(schema)
     if "boolean" in kinds and text.strip().lower() in (*_YES, *_NO):
         return text.strip().lower() in _YES
-    if "array" in kinds and not text.lstrip().startswith("["):
+    if "array" in kinds and "string" not in kinds and text.lstrip()[:1] not in ("[", "{"):
         return [part.strip() for part in text.split(",") if part.strip()]
-    from .tools.repair import repair
-
     return repair({"value": text}, {"properties": {"value": schema}}).get("value", text)
 
 

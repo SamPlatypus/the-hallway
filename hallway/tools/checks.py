@@ -15,12 +15,12 @@ _log = log.get("tools")
 
 
 def check_arguments(
-    entry: Entry, arguments: dict[str, Any], *, repair: bool = True
+    entry: Entry, arguments: dict[str, Any], *, repair: bool = True, what: str = "The arguments"
 ) -> dict[str, Any]:
     """Return the arguments if they match the schema, possibly after a repair.
 
     Raises :class:`ToolError` with everything that is wrong, so that a model
-    can correct all of it at once.
+    can correct all of it at once. ``what`` is what the message calls them.
     """
     schema = entry.schema("inputSchema")
     problems = schema.problems(arguments)
@@ -35,7 +35,7 @@ def check_arguments(
                 return repaired
     if problems:
         lines = "\n".join(f"- {problem}" for problem in problems)
-        raise ToolError(f"The arguments for {entry.key} are not right:\n{lines}")
+        raise ToolError(f"{what} for {entry.key} are not right:\n{lines}")
     return arguments
 
 

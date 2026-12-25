@@ -1,9 +1,12 @@
 """The threads that run request handlers.
 
-There are two lanes. *Heavy* work, meaning tool calls, may occupy only part of
+There are three lanes. *Heavy* work, meaning tool calls, may occupy only part of
 the pool, so a few slow tools can never keep a client from listing tools or
-reading a small file. Threads start on demand and exit when they have been idle
-for a while: an idle server on a phone should cost as little as possible.
+reading a small file. What happens in the *background*, meaning the handlers of
+events, has threads of its own as well, because nobody is waiting for it, but
+somebody may be waiting for a tool. Threads start on demand and exit when they
+have been idle for a while: an idle server on a phone should cost as little as
+possible.
 
 ``concurrent.futures`` offers neither lanes nor shrinking, and importing it
 costs about 25 ms and 4 MB on a phone.
@@ -25,6 +28,23 @@ if TYPE_CHECKING:
 
 _log = log.get("pool")
 
+#: In the order in which they get a free thread.
+LIGHT, HEAVY, BACKGROUND = "light", "heavy", "background"
+
+
+class _Lane:
+    __slots__ = ("limit", "running", "tasks")
+
+    def __init__(self) -> None:
+        self.tasks: collections.deque[Task] = collections.deque()
+        self.running = 0
+        #: How many of its tasks may run at once.
+        self.limit = 1
+
+    def ready(self) -> int:
+        """How many of the waiting tasks could start right now."""
+        return max(0, min(len(self.tasks), self.limit - self.running))
+
 
 class WorkerPool:
     def __init__(
@@ -32,24 +52,23 @@ class WorkerPool:
         *,
         light: int = 2,
         heavy: int = 2,
+        background: int = 1,
         max_queue: int = 64,
         idle_seconds: float = 15.0,
         name: str = "hallway-worker",
     ) -> None:
-        if light < 1 or heavy < 1 or max_queue < 1:
-            raise ValueError("light, heavy and max_queue must be at least 1")
-        self._light_limit = light
-        self._heavy_limit = heavy
+        if min(light, heavy, background, max_queue) < 1:
+            raise ValueError("light, heavy, background and max_queue must be at least 1")
+        self._light = light
+        self._background = background
         self._max_queue = max_queue
         self._idle_seconds = idle_seconds
         self._name = name
         self._cond = threading.Condition()
-        self._light: collections.deque[Task] = collections.deque()
-        self._heavy: collections.deque[Task] = collections.deque()
+        self._lanes = {name: _Lane() for name in (LIGHT, HEAVY, BACKGROUND)}
+        self._set_limits(heavy)
         self._threads: set[threading.Thread] = set()
         self._idle = 0
-        self._heavy_running = 0
-        self._running = 0
         self._closed = True
         self._counter = 0
 
@@ -67,8 +86,8 @@ class WorkerPool:
         """
         with self._cond:
             self._closed = True
-            self._light.clear()
-            self._heavy.clear()
+            for lane in self._lanes.values():
+                lane.tasks.clear()
             self._cond.notify_all()
             threads = [t for t in self._threads if t is not threading.current_thread()]
         deadline = time.monotonic() + timeout
@@ -77,22 +96,25 @@ class WorkerPool:
         return not any(thread.is_alive() for thread in threads)
 
     def set_heavy_limit(self, limit: int) -> None:
-        """Change how many heavy tasks may run at once, for example on low battery."""
+        """Change how many heavy tasks may run at once, for example on low battery.
+
+        There are never more in the background, either.
+        """
         with self._cond:
-            self._heavy_limit = max(1, limit)
+            self._set_limits(max(1, limit))
             self._spawn_if_needed()
             self._cond.notify_all()
 
     # -- use -------------------------------------------------------------
 
-    def submit(self, task: Task, *, heavy: bool = False) -> bool:
+    def submit(self, task: Task, *, lane: str = LIGHT) -> bool:
         """Queue a task.
 
         Returns False if the pool is closed, if the lane is full, or if the
         system has no thread left for it.
         """
         with self._cond:
-            queue = self._heavy if heavy else self._light
+            queue = self._lanes[lane].tasks
             if self._closed or len(queue) >= self._max_queue:
                 return False
             queue.append(task)
@@ -105,29 +127,33 @@ class WorkerPool:
 
     @property
     def heavy_limit(self) -> int:
-        return self._heavy_limit
+        return self._lanes[HEAVY].limit
 
     def stats(self) -> dict[str, int]:
         with self._cond:
+            lanes = self._lanes.values()
             return {
                 "threads": len(self._threads),
-                "running": self._running,
-                "heavy_running": self._heavy_running,
-                "heavy_limit": self._heavy_limit,
-                "queued": len(self._light) + len(self._heavy),
+                "running": sum(lane.running for lane in lanes),
+                "heavy_running": self._lanes[HEAVY].running,
+                "heavy_limit": self._lanes[HEAVY].limit,
+                "queued": sum(len(lane.tasks) for lane in lanes),
             }
 
     # -- internals (the condition's lock is held where noted) -------------
 
-    def _runnable(self) -> int:
-        """Queued tasks that could start right now. Lock held."""
-        free_heavy = max(0, self._heavy_limit - self._heavy_running)
-        return len(self._light) + min(len(self._heavy), free_heavy)
+    def _set_limits(self, heavy: int) -> None:
+        """Lock held."""
+        # Light work may use the threads for tools as well, while they are free.
+        self._lanes[LIGHT].limit = self._light + heavy
+        self._lanes[HEAVY].limit = heavy
+        self._lanes[BACKGROUND].limit = min(heavy, self._background)
 
     def _spawn_if_needed(self) -> None:
         """Lock held."""
-        limit = self._light_limit + self._heavy_limit
-        while self._runnable() > self._idle and len(self._threads) < limit:
+        ready = sum(lane.ready() for lane in self._lanes.values())
+        most = self._lanes[LIGHT].limit + self._lanes[BACKGROUND].limit
+        while ready > self._idle and len(self._threads) < most:
             self._counter += 1
             thread = threading.Thread(
                 target=self._work, name=f"{self._name}-{self._counter}", daemon=True
@@ -142,12 +168,11 @@ class WorkerPool:
                 _log.warning("cannot start another worker thread")
                 return
 
-    def _take(self) -> tuple[Task, bool] | None:
+    def _take(self) -> tuple[Task, _Lane] | None:
         """Lock held."""
-        if self._light:
-            return self._light.popleft(), False
-        if self._heavy and self._heavy_running < self._heavy_limit:
-            return self._heavy.popleft(), True
+        for lane in self._lanes.values():
+            if lane.ready():
+                return lane.tasks.popleft(), lane
         return None
 
     def _work(self) -> None:
@@ -164,10 +189,9 @@ class WorkerPool:
                             return
                         break
                     picked = self._take()
-                task, heavy = picked
+                task, lane = picked
                 self._idle -= 1
-                self._running += 1
-                self._heavy_running += heavy
+                lane.running += 1
             try:
                 task()
             except Exception:
@@ -177,5 +201,4 @@ class WorkerPool:
                 del task
                 with cond:
                     self._idle += 1
-                    self._running -= 1
-                    self._heavy_running -= heavy
+                    lane.running -= 1

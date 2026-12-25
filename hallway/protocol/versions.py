@@ -38,6 +38,17 @@ META_CLIENT_INFO = META_PREFIX + "clientInfo"
 META_LOG_LEVEL = META_PREFIX + "logLevel"
 META_SERVER_INFO = META_PREFIX + "serverInfo"
 META_SUBSCRIPTION_ID = META_PREFIX + "subscriptionId"
+#: Not a part of the protocol: how many characters of text the client has room for.
+META_MAX_TEXT = "hallway/max_text"
+#: Neither is this: identifies a server, so that servers that offer each other's
+#: tools can tell when something is their own.
+META_ID = "hallway/id"
+#: The servers through which something was passed on.
+META_VIA = "hallway/via"
+#: Marks a tool that is only there for clients that do not know resources.
+META_BRIDGE = "hallway/bridge"
+#: Says that a tool asks the user itself before it does anything.
+META_ASKS = "hallway/asks"
 
 #: Syslog severities, as used by ``notifications/message``.
 LOG_LEVELS = {

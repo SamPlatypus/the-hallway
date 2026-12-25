@@ -23,18 +23,32 @@ if TYPE_CHECKING:
     from ..registry.registry import Entry
 
 
-def open_app(options: argparse.Namespace, *, reports_failures: bool = False) -> Hallway:
+def open_app(
+    options: argparse.Namespace, *, reports_failures: bool = False, **more: Any
+) -> Hallway:
     """A server like the one that ``serve`` runs, but for a single command.
 
-    ``reports_failures`` says that the command itself mentions broken files.
+    ``reports_failures`` says that the command itself mentions broken files. For
+    ``more`` see :func:`sharing.build`.
     """
     if not options.log:
         log.configure("info", _report_others if reports_failures else report)
+        if more.get("connectors"):  # the command says what is wrong with these
+            names = {*more["connectors"], "config"}
+            log.configure("info", lambda *what: None if what[1] in names else report(*what))
     # There is nothing to save during a single command.
-    app = sharing.build(options, calls_per_minute=0, governor=False)
+    app = sharing.build(options, calls_per_minute=0, governor=False, **more)
+    # What has happened is a matter for a real server.
+    app.events.is_passive = app.connectors.is_passive = True
+    app.connectors.on_wait = _announce_wait
     assert app.home is not None
     app.home.create()
     return app
+
+
+def _announce_wait(name: str) -> None:
+    if sys.stderr.isatty():
+        print(styled(f"Asking {name} what it offers ...", "dim", sys.stderr), file=sys.stderr)
 
 
 def _report_others(level: str, component: str, message: str) -> None:
@@ -55,7 +69,7 @@ def new(options: argparse.Namespace) -> int:
         return 0
     home = Home(options.home)
     home.create()
-    folder = home.prompts if scaffold.is_prompt(options.template) else home.plugins
+    folder = getattr(home, scaffold.place_of(options.template))
     paths = scaffold.create(folder, options.name, options.template, test=options.test)
     for path in paths:
         print(f"Created {styled(shorten(path), 'bold')}")
@@ -171,10 +185,11 @@ def tools(options: argparse.Namespace) -> int:
 def show_failures(app: Hallway) -> int:
     """Mention files that cannot be loaded. Returns the exit code."""
     errors = app.registry.status()["errors"]
-    for path, error in errors.items():
-        text = f"{os.path.basename(path)} cannot be loaded: {error}"
+    texts = [f"{os.path.basename(path)} cannot be loaded: {e}" for path, e in errors.items()]
+    texts += app.connectors.problems().values()
+    for text in texts:
         print(styled(text, "red", sys.stderr), file=sys.stderr)
-    return 1 if errors else 0
+    return 1 if texts else 0
 
 
 def enable(options: argparse.Namespace) -> int:
@@ -197,7 +212,7 @@ def _switch(options: argparse.Namespace, on: bool) -> int:
             if "://" in options.name:
                 kinds = ["template" if "{" in options.name else "resource"]
             else:
-                kinds = ["tool", "prompt"]
+                kinds = ["handler"] if "." in options.name else ["tool", "prompt"]
             if on and all(app.registry.is_enabled(kind, options.name) for kind in kinds):
                 raise HallwayError(f"there is nothing named {options.name}")
         for kind in kinds:

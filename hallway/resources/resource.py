@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..errors import NotFound
-from ..kit.item import Item, finish, mark, snake_case
+from ..kit.item import Item, mark, snake_case
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -41,6 +41,8 @@ class Resource(Item):
     What takes the place of a variable is checked and converted like the
     arguments of a tool.
     """
+
+    work = "read"
 
     #: The address: ``notes://today``, or a template such as ``notes://{name}``.
     uri: str = ""
@@ -183,7 +185,7 @@ class Resource(Item):
         if parameters.context is not None:
             arguments[parameters.context] = context
         try:
-            value = finish(self.read(**arguments))
+            value = context._link.finish(self.read(**arguments))
         except FileNotFoundError as exc:
             raise NotFound(f"There is no {uri}") from exc
         if value is None:
@@ -228,8 +230,8 @@ def _call_index(index: Callable[..., Iterable[Any]], context: Context) -> Iterab
     from ..kit.hints import names_of
 
     names, _ = names_of(index)
-    values: Iterable[Any] | None = finish(index(**({"ctx": context} if "ctx" in names else {})))
-    return values or ()
+    values: Iterable[Any] | None = index(**({"ctx": context} if "ctx" in names else {}))
+    return context._link.finish(values) or ()
 
 
 def _values(item: Any, template: Template) -> dict[str, Any]:

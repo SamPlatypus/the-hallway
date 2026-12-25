@@ -311,19 +311,20 @@ class Templates(CommandCase):
         self.assertGreaterEqual(len(scaffold.templates()), 7)
 
     def test_each_one(self):
-        folders = {self.plugins: 0, self.prompts: 0}
+        folders = {os.path.join(self.home, n): 0 for n in ("plugins", "prompts", "connectors")}
+        commands = {"prompts": "prompt", "connectors": "plug"}
         for template in scaffold.templates():
             with self.subTest(template):
                 name = f"pocket_{template}"
                 output = self.succeed("new", f"Pocket {template}", "-t", template, "--test")
-                is_prompt = scaffold.is_prompt(template)
-                folder = self.prompts if is_prompt else self.plugins
+                place = scaffold.place_of(template)
+                folder = os.path.join(self.home, place)
                 folders[folder] += 1
-                path = os.path.join(folder, name + (".md" if is_prompt else ".py"))
+                path = os.path.join(folder, name + (".md" if place == "prompts" else ".py"))
                 self.assertIn(path, output)
                 with open(path, encoding="utf-8") as file:
                     self.assertNotIn("my_tool", file.read())
-                command = "prompt" if is_prompt else "call"
+                command = commands.get(place, "emit" if template == "event" else "call")
                 self.assertRegex(output, f"Try it:    hallway {command} (add_to_)?{name}")
                 checked = self.succeed("check", name)
                 shown = "pocket-resource://{day}" if template == "resource" else name

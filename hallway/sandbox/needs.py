@@ -11,6 +11,7 @@ A plugin says so in a constant near the top of its file::
         "resources": ["device://battery"],       # of this server, or "device://*"
         "tools": ["list_files"],                 # of this server, or True for all
         "prompts": ["persona"],
+        "events": ["home.*"],                    # that it sends, or True for all
         "memory_mb": 512,
     }
 
@@ -30,7 +31,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
-_USES = {"resource": "resources", "tool": "tools", "prompt": "prompts"}
+_USES = {"resource": "resources", "tool": "tools", "prompt": "prompts", "event": "events"}
 _KEYS = ("read", "write", "network", "programs", "env", *_USES.values(), "memory_mb")
 #: Python itself needs about 10 MB, and a plugin that needs more than the upper
 #: bound does not fit on a phone next to a language model.
@@ -51,6 +52,7 @@ class Needs:
     resources: list[str] | bool
     tools: list[str] | bool
     prompts: list[str] | bool
+    events: list[str] | bool
     memory_mb: int | None
 
     def __init__(self, raw: Any = None) -> None:
@@ -68,6 +70,7 @@ class Needs:
         self.resources = _names_or_all(raw, "resources")
         self.tools = _names_or_all(raw, "tools")
         self.prompts = _names_or_all(raw, "prompts")
+        self.events = _names_or_all(raw, "events")
         memory = raw.get("memory_mb")
         if memory is not None and (
             type(memory) is not int or not MIN_MEMORY_MB <= memory <= MAX_MEMORY_MB
@@ -101,6 +104,9 @@ class Needs:
             if names:
                 shown = "" if names is True else ": " + ", ".join(names)
                 lines.append(f"{verb} {key} of this server{shown}")
+        if self.events:
+            names = "any events" if self.events is True else ", ".join(self.events)
+            lines.append("send " + names)
         if self.memory_mb:
             lines.append(f"use {self.memory_mb} MB of memory")
         return lines
@@ -109,15 +115,18 @@ class Needs:
         """Raise :class:`ToolError` if the plugin has not declared that it uses this."""
         if kind not in _USES:
             return  # the language model, which any plugin may ask
+        if kind == "event" and key.startswith(plugin.removesuffix(".py") + "."):
+            return  # it tells others about itself
         allowed = getattr(self, _USES[kind])
         if allowed is True or any(
             key.startswith(name[:-1]) if name.endswith("*") else key == name
             for name in allowed or ()
         ):
             return
+        verb = "send" if kind == "event" else "use"
         raise ToolError(
-            f"{plugin} may not use the {kind} {key}. If it should, write this near the top of the "
-            f'file: NEEDS = {{"{_USES[kind]}": ["{key}"]}}'
+            f"{plugin} may not {verb} the {kind} {key}. If it should, write this near the top of "
+            f'the file: NEEDS = {{"{_USES[kind]}": ["{key}"]}}'
         )
 
     def resolved(self) -> dict[str, Any]:

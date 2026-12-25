@@ -9,6 +9,7 @@ accepted, and otherwise the answer says what would be right.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from typing import Literal
@@ -26,13 +27,18 @@ from .files import SharedFolder, explain, readable, size_text
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from typing import Any
 
     from ..tools.tool import Tool
 
 MAX_ENTRIES = 100
+#: If there are not more files, all of them are named when one is not found.
+MAX_HINTS = 12
 MAX_NEWEST = 30
 MAX_IMAGE_BYTES = 2_000_000
+#: What the notes around a result need, such as how to read on.
+_NOTE_CHARS = 300
 #: How many replaced files are kept, and how large they may be together.
 MAX_KEPT = 50
 MAX_KEPT_BYTES = 20_000_000
@@ -91,13 +97,19 @@ class Files:
         folder, inside = self.find(path)
         return from_path(os.path.join(folder.path, inside) if inside else folder.path)
 
+    def locate(self, name: str) -> str:
+        """The full path of a shared file, for a program that has to open it."""
+        folder, path = self._find_file(name)
+        return folder.locate(path)
+
     def _names(self, between: str = ", ") -> str:
         return between.join(folder.name for folder in self.folders)
 
     def _find_file(self, text: str) -> tuple[SharedFolder, str]:
         """Like :meth:`find` for a file that has to exist.
 
-        If only one file has this name, it does not matter where it is.
+        If only one file has this name, it does not matter where it is, and not
+        even that its ending is another one.
         """
         problem: ToolError
         try:
@@ -109,28 +121,32 @@ class Files:
         except NotFound as exc:
             problem = exc
         wanted = fold(os.path.basename(readable(text.strip().rstrip("/"))))
+        stem = _stem(wanted)
         labels: dict[str, tuple[SharedFolder, str]] = {}
         same = []
+        alike = []
         patience = time.monotonic() + 2
         for folder in self.folders:
             for full, _ in folder.walk():
                 found = folder, folder.relative(full)
                 labels[folder.label(full)] = found
                 name = fold(readable(os.path.basename(full)))
-                if wanted and wanted in (name, name.rpartition(".")[0]):
+                if wanted and wanted in (name, _stem(name)):
                     same.append(found)
+                elif stem and stem == _stem(name):
+                    alike.append(found)
                 if len(labels) >= files.MAX_WALKED or time.monotonic() > patience:
                     break
-        if len(same) == 1:
-            return same[0]
+        if len(same or alike) == 1:
+            return (same or alike)[0]
         similar = [f.label(os.path.join(f.path, path)) for f, path in same[:3]]
         if not similar and wanted:
-            from difflib import get_close_matches
-
-            by_name = {fold(label.rpartition("/")[2]): label for label in labels}
-            similar = [by_name[name] for name in get_close_matches(wanted, by_name, n=2)]
-        hint = f". Did you mean {' or '.join(similar)}?" if similar else ""
-        raise NotFound(f"{problem}{hint}")
+            similar = _similar(wanted, labels)
+        if similar:
+            raise NotFound(f"{problem}. Did you mean {' or '.join(similar)}?")
+        if labels and len(labels) <= MAX_HINTS:
+            raise NotFound(f"{problem}. There are only: {', '.join(labels)}")
+        raise NotFound(f"{problem}. Use search_files to find it")
 
     # -- tools -----------------------------------------------------------
 
@@ -145,7 +161,8 @@ class Files:
             FunctionTool(self.read_file, description="Reads a file.", **reading),
             FunctionTool(
                 self.search_files,
-                description=f"Finds files by words in their name or text. {where}",
+                description="Finds files by words in their name or text. Use it if you do not know "
+                f"where something is. {where}",
                 **reading,
             ),
         ]
@@ -161,7 +178,7 @@ class Files:
             )
         return found
 
-    def list_files(self, ctx: Context, folder: str = "", newest_first: bool = False) -> str:
+    def list_files(self, ctx: Context, folder: str = "", newest_first: bool = False) -> str | Image:
         """
         Args:
             folder: Which folder. Leave it out for an overview
@@ -179,19 +196,26 @@ class Files:
             from .search import newest
 
             places = [(f, "") for f in self.folders] if everywhere else [self.find(folder)]
-            return newest(places, MAX_NEWEST, self.max_text, ctx)
+            return newest(places, MAX_NEWEST, self._room(ctx), ctx)
         shared, path = self.find(folder)
+        if os.path.isfile(shared.locate(path)):
+            return self.read_file(folder, ctx)  # which is what a model means then
         if ctx.wants_data:
             entries = shared.entries(path)[: files.MAX_LISTED]
             data = [files.facts(shared, full) for full, _ in entries]
             return Reply(files.listing(shared, path), data=[each for each in data if each])
-        return f"In {shared.label(shared.locate(path))}:\n{self._listing(shared, path)}"
+        return f"In {shared.label(shared.locate(path))}:\n{self._listing(shared, path, ctx)}"
 
-    def _listing(self, folder: SharedFolder, path: str) -> str:
+    def _listing(self, folder: SharedFolder, path: str, ctx: Context) -> str:
         lines = files.listing(folder, path).split("\n")
-        return fit(lines, MAX_ENTRIES, self.max_text, "more. Use search_files to find one of them.")
+        hint = "more. Use search_files to find one of them."
+        return fit(lines, MAX_ENTRIES, self._room(ctx), hint)
 
-    def read_file(self, path: str, start: int = 1) -> str | Image:
+    def _room(self, ctx: Context) -> int:
+        """How many characters a result may have, without the notes around it."""
+        return min(self.max_text, ctx.max_text - _NOTE_CHARS)
+
+    def read_file(self, path: str, ctx: Context, start: int = 1) -> str | Image:
         """
         Args:
             path: Such as notes/shopping.txt
@@ -201,7 +225,7 @@ class Files:
         full = folder.locate(inside)
         label = folder.label(full)
         if os.path.isdir(full):
-            return f"{label} is a folder with these files:\n{self._listing(folder, inside)}"
+            return f"{label} is a folder with these files:\n{self._listing(folder, inside, ctx)}"
         kind = mime.by_name(full)
         file, status = folder.open(inside)
         with file:
@@ -212,7 +236,7 @@ class Files:
                     f"{label} is not a text ({kind}, {size_text(status.st_size)}), so it cannot "
                     "be read here."
                 )
-            part = files.read_lines(file, label, max(1, start), None, self.max_text)
+            part = files.read_lines(file, label, max(1, start), None, self._room(ctx))
         # Say so if the model has asked for something else.
         text = "" if label.lower().endswith(path.strip().lower()) else f"[{label}]\n"
         text += part.text or "[The file is empty.]"
@@ -242,7 +266,8 @@ class Files:
         if not inside:
             raise ToolError(f"The path needs the name of a file, such as {folder.name}/new.txt")
         # What was found may be a link that leads somewhere else.
-        full = folder.locate(folder.relative(self._existing(folder.locate(inside))))
+        existing = self._existing(folder.locate(inside), mode == "append")
+        full = folder.locate(folder.relative(existing))
         label = folder.label(full)
         if os.path.isdir(full):
             raise ToolError(f"{label} is a folder. Add the name of a file.")
@@ -273,15 +298,20 @@ class Files:
         note = f" The old text was kept in {kept}." if kept else ""
         return f"Replaced the text of {label}.{note}"
 
-    def _existing(self, full: str) -> str:
-        """The file that a model means if it leaves out the ending."""
+    def _existing(self, full: str, must_exist: bool) -> str:
+        """The file that a model means if it leaves out the ending.
+
+        If it has to be there already, the ending may also be a wrong one.
+        """
         folder, name = os.path.split(full)
-        if os.path.exists(full) or "." in name:
+        if os.path.exists(full) or ("." in name and not must_exist):
             return full
         try:
-            found = [entry for entry in os.listdir(folder) if entry.rpartition(".")[0] == name]
+            found = [entry for entry in os.listdir(folder) if _stem(entry) == _stem(name)]
         except OSError:
             found = []
+        if "." in name:
+            return os.path.join(folder, found[0]) if len(found) == 1 else full
         # Android opens files by their ending, so one without is of little use.
         return os.path.join(folder, found[0] if len(found) == 1 else name + ".txt")
 
@@ -318,7 +348,36 @@ class Files:
             places = [(shared, "") for shared in self.folders]
         else:
             places = [self.find(folder)]
-        return search(places, text, ctx, self.max_text)
+        return search(places, text, ctx, self._room(ctx))
+
+
+def _stem(name: str) -> str:
+    """A name without its ending."""
+    return name.rpartition(".")[0] or name
+
+
+def _similar(wanted: str, labels: Iterable[str]) -> list[str]:
+    """The files that somebody may mean who has guessed a name.
+
+    Either it is spelled almost the same, or it has a word in common: whoever
+    looks for ``trip_to_rome.txt`` would like to see ``rome.md``.
+    """
+    from difflib import get_close_matches
+
+    by_name = {fold(readable(label.rpartition("/")[2])): label for label in labels}
+    close = get_close_matches(wanted, by_name, n=2)
+    if close:
+        return [by_name[name] for name in close]
+    words = set(_words(wanted))
+    shared = {name: len(words.intersection(_words(name))) for name in by_name}
+    best = sorted((name for name in by_name if shared[name]), key=lambda name: -shared[name])
+    return [by_name[name] for name in best[:3]]
+
+
+def _words(name: str) -> list[str]:
+    """The words in the name of a file, without its ending."""
+    stem = name.rpartition(".")[0] or name
+    return [word for word in re.split(r"[\W_]+", stem) if len(word) > 2 and word != "the"]
 
 
 def write_text(full: str, text: str, label: str) -> None:

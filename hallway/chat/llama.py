@@ -1,0 +1,134 @@
+"""Starts llama-server so that it suits a phone, and so that the model knows the tools.
+
+Without options it is made for a computer: it would divide its room among four
+conversations, use all cores although the fast ones then wait for the slow ones,
+and keep up to 8 GB of old conversations in memory. Worse, the template inside of
+Gemma 3 does not know that there are tools, and llama-server drops them without
+a word.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+from ..device import termux
+from ..device.cores import fast_cores
+from ..errors import HallwayError
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+    from typing import Any
+
+    from ..home import Home
+    from .gguf import ModelFile
+
+PROGRAM = "llama-server"
+#: For how many tokens there is room. The tools of a usual server need a quarter of it.
+CONTEXT = 8192
+#: States to which the model can go back without reading everything again. One is the
+#: end of the tools, and the last answer needs up to three. See docs/07.
+CHECKPOINTS = 4
+#: Room for conversations that others have interrupted, in MB. A model with 4 billion
+#: parameters needs more than 500 for each of them, which is a lot on a phone. Instead,
+#: ``hallway chat`` lets it remember the tools from a file. See :mod:`hallway.chat.kept`.
+CACHE_MB = 0
+#: How long a tool may take. The server of the tools ends them sooner.
+_TOOL_MS = 600_000
+_TEMPLATE = "gemma3.jinja"
+
+
+def find_program() -> str:
+    path = termux.program(PROGRAM)
+    if path is None:
+        raise HallwayError(
+            f"{PROGRAM} is missing. In Termux, install it with: pkg install llama-cpp"
+        )
+    return path
+
+
+def known_options(program: str) -> set[str]:
+    """The options that this version has. New ones appear every few weeks."""
+    try:
+        text = subprocess.run(
+            [program, "--help"],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HallwayError(f"{program} does not run: {exc}") from exc
+    return set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", text))
+
+
+def command(
+    program: str,
+    model: ModelFile,
+    home: Home,
+    *,
+    port: int,
+    context: int = 0,
+    tools: bool = True,
+    known: Collection[str],
+    more: Sequence[str] = (),
+) -> list[str]:
+    """How to start llama-server. ``more`` are options of the user, which win."""
+    room = context or min(CONTEXT, model.context or CONTEXT)
+    options: dict[str, Any] = {
+        "--model": model.path,
+        "--port": port,
+        "--ctx-size": room,
+        "--parallel": 1,
+        "--ctx-checkpoints": CHECKPOINTS,
+        "--cache-ram": CACHE_MB,
+        "--slot-save-path": home.llama,
+    }
+    cores = fast_cores()
+    if cores:
+        options["--threads"] = len(cores)
+    if model.leaves_tools_out:
+        options["--chat-template-file"] = template()
+    if tools:
+        options["--mcp-servers-config"] = _servers(home)
+        # Every app on the phone can reach the port, and so the tools.
+        options["--api-key-file"] = home.model_key
+    found = [program]
+    for name, value in options.items():
+        if name in known:
+            found += [name, str(value)]
+    return [*found, *more]
+
+
+def template() -> str:
+    """The path of the template for Gemma 3 that knows about tools."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), _TEMPLATE)
+
+
+def _servers(home: Home) -> str:
+    """The file that tells llama-server about us. Other servers in it stay."""
+    path = os.path.join(home.llama, "mcp.json")
+    try:
+        with open(path, encoding="utf-8") as file:
+            before = json.load(file)
+    except (OSError, ValueError):
+        before = {}
+    others = before.get("mcpServers") if isinstance(before, dict) else None
+    package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ours = {
+        "command": sys.executable,
+        "args": [package, "connect", "--home", home.path],
+        "timeout_ms": _TOOL_MS,
+    }
+    wanted = {"mcpServers": {**(others if isinstance(others, dict) else {}), "hallway": ours}}
+    if wanted != before:
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(wanted, file, indent=2)
+            file.write("\n")
+    return path

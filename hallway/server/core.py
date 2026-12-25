@@ -16,14 +16,16 @@ from ..errors import (
     RpcError,
     TransportError,
 )
+from ..kit.coroutines import Coroutines
 from ..protocol import jsonrpc, versions
 from . import lifecycle
 from .connection import LegacySession, busy
-from .pool import WorkerPool
+from .pool import BACKGROUND, HEAVY, LIGHT, WorkerPool
 from .subscriptions import PENDING, Hub
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from asyncio import AbstractEventLoop
     from collections.abc import Callable, Iterable
     from typing import Any
 
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     from .connection import Connection
     from .context import RequestContext
     from .inner import Offer
+    from .interact import Owner
 
     Handler = Callable[[RequestContext, dict[str, Any]], dict[str, Any]]
     Observer = Callable[[str, dict[str, Any]], object]
@@ -42,8 +45,8 @@ _log = log.get("server")
 # Where a handler runs. Inline handlers may also run while the server starts or
 # restarts, so they must neither block nor rely on a feature that was started.
 INLINE = "inline"  # on the thread that read the message
-LIGHT = "light"  # in the pool; short work such as listing or reading
-HEAVY = "heavy"  # in the pool, with limited concurrency; tool calls
+# The others run in the pool: short work such as listing, work that takes longer
+# such as tool calls, and what nobody waits for. The last two are limited.
 
 BOTH_ERAS = frozenset({versions.MODERN, versions.LEGACY})
 
@@ -52,6 +55,7 @@ class Limits:
     """Bounds that keep a server small. The defaults suit a phone."""
 
     __slots__ = (
+        "background_threads",
         "client_reply_seconds",
         "drain_seconds",
         "heavy_threads",
@@ -72,6 +76,7 @@ class Limits:
         max_queue: int = 64,
         light_threads: int = 2,
         heavy_threads: int = 2,
+        background_threads: int = 2,
         idle_thread_seconds: float = 15.0,
         drain_seconds: float = 5.0,
         client_reply_seconds: float = 300.0,
@@ -87,6 +92,8 @@ class Limits:
         self.light_threads = light_threads
         #: Tool calls that may run at the same time.
         self.heavy_threads = heavy_threads
+        #: Handlers of events that may run at the same time.
+        self.background_threads = background_threads
         self.idle_thread_seconds = idle_thread_seconds
         #: How long a stop or restart waits for running requests.
         self.drain_seconds = drain_seconds
@@ -159,6 +166,7 @@ class Server:
         instructions: str | Callable[[], str | None] | None = None,
         limits: Limits | None = None,
         secret: bytes | Callable[[], bytes] | None = None,
+        identity: str | Callable[[], str] | None = None,
     ) -> None:
         self.name = name
         self.version = version
@@ -178,6 +186,7 @@ class Server:
         self.pool = WorkerPool(
             light=self.limits.light_threads,
             heavy=self.limits.heavy_threads,
+            background=self.limits.background_threads,
             max_queue=self.limits.max_queue,
             idle_seconds=self.limits.idle_thread_seconds,
         )
@@ -187,9 +196,15 @@ class Server:
         #: What tools, resources and prompts can use of each other. See
         #: :mod:`hallway.server.inner`.
         self.offers: dict[str, Offer] = {}
+        #: Runs the ``async`` functions of the application.
+        self.coroutines = Coroutines()
         #: Watches battery and memory, if it was mounted.
         self.governor: Governor | None = None
+        #: Answers what a client cannot ask its user. See :mod:`.interact`.
+        self.owner: Owner | None = None
         self._secret = secret
+        self._identity = identity
+        self._is_known = identity is not None
         self._reactor: Reactor | None = None
         self._control = threading.RLock()
         self._cond = threading.Condition()
@@ -212,7 +227,7 @@ class Server:
         eras: Iterable[str] = BOTH_ERAS,
     ) -> None:
         """Register the handler for a JSON-RPC method."""
-        if lane not in (INLINE, LIGHT, HEAVY):
+        if lane not in (INLINE, LIGHT, HEAVY, BACKGROUND):
             raise ConfigError(f"unknown lane {lane!r}")
         if name in self.methods:
             raise ConfigError(f"method {name} is already registered")
@@ -248,9 +263,10 @@ class Server:
         """Call ``observer(event, data)`` for server events. Returns a remover.
 
         Events are ``"state"``, ``"request"`` (one has finished), those of the
-        features such as ``"tool"``, and ``"power"`` (energy or memory is saved
-        from now on, or not any more). Observers run on server threads and must
-        be quick.
+        features such as ``"tool"`` and ``"handler"`` (one was called), and
+        ``"power"`` (energy or memory is saved from now on, or not any more).
+        Observers run on server threads and must be quick. What happens outside of
+        the server is a matter for :meth:`~hallway.events.bus.EventBus.listen`.
         """
         self._observers.append(observer)
 
@@ -305,6 +321,27 @@ class Server:
             self._secret = self._secret()
         return self._secret
 
+    def identity(self) -> str:
+        """Distinguishes this server from all others, whatever they are called.
+
+        Random unless one was given, or a function that knows one.
+        """
+        if self._identity is None:
+            self._identity = os.urandom(8).hex()
+        elif callable(self._identity):
+            self._identity = self._identity()
+        return self._identity
+
+    def _own_meta(self) -> dict[str, Any]:
+        """The identity, if others can meet this very server in more than one way.
+
+        They keep it with everything that comes from here. So a program that is
+        another one each time it is started should not mention it.
+        """
+        if self._is_known or any(transport.endpoint() for transport in self.transports):
+            return {"_meta": {versions.META_ID: self.identity()}}
+        return {}
+
     @property
     def reactor(self) -> Reactor:
         """The I/O loop that all socket transports of this server share."""
@@ -336,10 +373,15 @@ class Server:
     def state(self) -> str:
         return self.lifecycle.state
 
-    def start(self) -> None:
-        """Start everything. If a part fails, the rest is stopped again."""
+    def start(self, loop: AbstractEventLoop | None = None) -> None:
+        """Start everything. If a part fails, the rest is stopped again.
+
+        ``loop`` runs the ``async`` functions of the application. It has to run in
+        another thread. Without it, there is one of our own if it is needed.
+        """
         with self._control:
             self.lifecycle.advance(lifecycle.STARTING)
+            self.coroutines.use(loop)
             self._stop_reason = None
             self._gate = _HOLD
             started: list[Any] = []
@@ -351,6 +393,7 @@ class Server:
             except BaseException as exc:
                 lifecycle.stop_all(started)
                 self.pool.close()
+                self.coroutines.close()
                 self._shut_gate("The server failed to start")
                 self.lifecycle.advance(lifecycle.FAILED, exc)
                 raise
@@ -370,6 +413,7 @@ class Server:
 
     def stop(self, reason: str = "stopped", *, grace: float | None = None) -> None:
         """Finish running requests, then stop. Safe to call more than once."""
+        self.coroutines.require_another_thread("stop")
         with self._control:
             if self.state != lifecycle.RUNNING:
                 return
@@ -386,6 +430,7 @@ class Server:
                 connection.close("the server stopped")
             self.pool.close()
             lifecycle.stop_all(self.features)
+            self.coroutines.close()
             self.lifecycle.advance(lifecycle.STOPPED)
         self.emit("state", {"state": lifecycle.STOPPED})
 
@@ -395,6 +440,7 @@ class Server:
         Requests that arrive during the restart are held back and answered
         afterwards. If a feature cannot start again, the server stops.
         """
+        self.coroutines.require_another_thread("restart")
         with self._control:
             if self.state != lifecycle.RUNNING:
                 raise LifecycleError(f"cannot restart a server that is {self.state}")
@@ -414,6 +460,7 @@ class Server:
                 for connection in list(self.connections):
                     connection.close("the server failed to restart")
                 self.pool.close()
+                self.coroutines.close()
                 self.lifecycle.advance(lifecycle.FAILED, exc)
                 raise
             self.lifecycle.advance(lifecycle.RUNNING)
@@ -528,7 +575,7 @@ class Server:
             self._running.add(ctx)
         if spec.lane == INLINE:
             self._execute(ctx, spec)
-        elif not self.pool.submit(lambda: self._execute(ctx, spec), heavy=spec.lane == HEAVY):
+        elif not self.pool.submit(lambda: self._execute(ctx, spec), lane=spec.lane):
             ctx.fail(busy(), early=True)
 
     def _execute(self, ctx: RequestContext, spec: MethodSpec) -> None:
@@ -612,6 +659,7 @@ class Server:
             "capabilities": self.capabilities(versions.MODERN),
             "ttlMs": 60_000,
             "cacheScope": "private",
+            **self._own_meta(),
         }
         instructions = self.current_instructions()
         if instructions:
@@ -640,6 +688,7 @@ class Server:
             "protocolVersion": version,
             "capabilities": self.capabilities(versions.LEGACY),
             "serverInfo": self.info(version),
+            **self._own_meta(),
         }
         instructions = self.current_instructions()
         if instructions:

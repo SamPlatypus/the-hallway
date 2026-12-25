@@ -99,6 +99,11 @@ def _describe(home: Home, facts: dict[str, Any]) -> list[str]:
     names = {"tools": "tool", "resources": "resource", "prompts": "prompt"}
     counts = {**offers, "resources": offers["resources"] + offers["templates"]}
     lines.append(row("Offers", ", ".join(_count(counts[key], one) for key, one in names.items())))
+    if offers["handlers"]:
+        lines.append(row("Events", f"{_count(offers['handlers'], 'handler')} waiting"))
+    plugged = [name for name, each in facts["connectors"].items() if each["state"] != "off"]
+    if plugged:
+        lines.append(row("Plugged", ", ".join(plugged)))
     lines.append(row("Clients", str(facts["clients"])))
     memory = f"{facts['memory_kb'] >> 10} MB"
     processes = facts["processes"]
@@ -115,7 +120,8 @@ def _describe(home: Home, facts: dict[str, Any]) -> list[str]:
     if reasons:
         lines.append(row("Saving", f"because {' and '.join(reasons)}"))
     for name, problem in facts["problems"].items():
-        text = problem if name in problem else f"{shorten(name)}: {problem}"
+        is_named = name in problem or name.startswith("connectors.")
+        text = problem if is_named else f"{shorten(name)}: {problem}"
         lines.append(styled(row("Problem", text), "red"))
     return lines
 

@@ -26,6 +26,7 @@ version = { attr = "hallway.__version__" }
 include = ["hallway*"]
 
 [tool.setuptools.package-data]
+"hallway.chat" = ["*.jinja"]
 "hallway.kit.templates" = ["*.md"]
 
 [tool.ruff]
@@ -51,6 +52,7 @@ combine-as-imports = true
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["PLW1510", "RUF012", "E501", "PLR0904", "B023"]
+"hallway/connectors/*" = ["RUF012"] # settings may have lists as defaults, which are copied
 
 [tool.mypy]
 python_version = "3.10"

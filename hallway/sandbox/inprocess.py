@@ -54,6 +54,12 @@ class Interrupted(ControlFlow):
 class _Link(RequestLink):
     """What the server does for a plugin is not bound by what the plugin may do."""
 
+    #: The guard belongs to the thread, so the plugin has to stay in it.
+    finish = ContextLink.finish
+
+    def _wait_for_others(self) -> None:
+        self._continue()  # its event loop is in this thread, too, and nobody else needs it
+
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         with _Unguarded():
             return super().ask(requests)

@@ -99,6 +99,7 @@ class Sharing:
         if self._files is None:
             self._files = Files(keep=self._keep, max_text=self._max_text)
             self._resources.short_names = self._files.address
+            self._resources.locate = self._files.locate
         self._files.add(folder)
         self._resources.add(*folder.resources())
         # The descriptions contain the names of all folders.
@@ -204,4 +205,4 @@ class Sharing:
         if after:
             self._tools.add(*after)
         if not self.folders:
-            self._resources.short_names = None
+            self._resources.short_names = self._resources.locate = None

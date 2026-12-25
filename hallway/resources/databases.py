@@ -39,6 +39,8 @@ _BUSY_SECONDS = 2.0
 #: How often SQLite asks whether it may continue, in steps of its virtual machine.
 _STEPS = 10_000
 _MAX_CELL = 1_000_000
+#: What the note after the rows needs.
+_NOTE_CHARS = 100
 _LIMIT_LENGTH = 0  # SQLITE_LIMIT_LENGTH, which Python knows only since 3.11
 #: What a query may do. Everything else is refused, such as ATTACH and PRAGMA.
 _ALLOWED = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE}
@@ -412,7 +414,8 @@ class Databases:
                 names = [column[0] for column in cursor.description]
                 if ctx.wants_data:
                     return _complete(names, cursor)
-                text, count, is_all = to_text(names, cursor, MAX_RESULT_ROWS, self.max_text)
+                room = min(self.max_text, ctx.max_text - _NOTE_CHARS)
+                text, count, is_all = to_text(names, cursor, MAX_RESULT_ROWS, room)
             except (sqlite3.Error, sqlite3.Warning) as exc:
                 raise explain(exc, chosen, sql) from exc
         finally:
@@ -481,6 +484,9 @@ def explain(exc: BaseException, database: SharedDatabase, sql: str) -> ToolError
         used = [table for name, table in tables.items() if name.lower() in sql.lower()]
         shown = [table.describe() for table in (used or tables.values())][:8]
         hint = " There are: " + "; ".join(shown)
+        name = re.search(r"no such table: (\S+\.\w{2,4})$", text)
+        if name is not None:  # "calendar.txt" is not the table "txt" of "calendar"
+            hint += f". A file such as {name[1]} is not in a database. Use another tool for it"
     return ToolError(f"The query cannot be used: {text}.{hint}")
 
 

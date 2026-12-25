@@ -65,6 +65,16 @@ _TYPES = {
     "application/octet-stream": "bin gguf so dex",
 }
 _BY_ENDING = {ending: kind for kind, endings in _TYPES.items() for ending in endings.split()}
+_BEGINNINGS = {
+    b"\x89PNG\r\n\x1a\n": "image/png",
+    b"\xff\xd8\xff": "image/jpeg",
+    b"GIF8": "image/gif",
+    b"OggS": "audio/ogg",
+    b"ID3": "audio/mpeg",
+    b"\xff\xfb": "audio/mpeg",
+    b"fLaC": "audio/flac",
+    b"%PDF-": "application/pdf",
+}
 #: Types that are text although their name does not begin with ``text/``.
 _TEXT = ("json", "jsonl", "xml", "yaml", "toml", "sql", "x-subrip", "javascript")
 #: How much of a file decides whether it is text.
@@ -74,6 +84,16 @@ _HEAD = 8192
 def by_name(name: str) -> str | None:
     """The type that belongs to the ending of a file name."""
     return _BY_ENDING.get(name.rpartition(".")[2].lower()) if "." in name else None
+
+
+def by_content(data: bytes) -> str | None:
+    """The type of data that begins like this, if it is a picture, a sound or a PDF."""
+    for start, kind in _BEGINNINGS.items():
+        if data.startswith(start):
+            return kind
+    if data[:4] == b"RIFF":
+        return {b"WEBP": "image/webp", b"WAVE": "audio/wav"}.get(data[8:12])
+    return None
 
 
 def is_text(mime_type: str) -> bool:

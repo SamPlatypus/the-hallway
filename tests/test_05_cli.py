@@ -148,7 +148,7 @@ class Prompts(CommandCase):
         self.assertIn("(The answer is not complete", errors)
         fake.stop()
         self.fail_with(
-            f"There is no language model at {fake.url}. Is it running?",
+            f"There is no language model at {fake.url}. Start it with: hallway llama",
             *("prompt", "greet", "name=Ada", "--run", "--model", fake.url),
         )
 

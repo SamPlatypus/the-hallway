@@ -10,7 +10,7 @@ from typing import Annotated
 
 from hallway import Context, Field, Hallway, Result, Tool, ToolError, tool
 from hallway.client import ClientError
-from hallway.errors import RequestCancelled, RpcError
+from hallway.errors import RequestCancelled, RpcError, TransportError
 from hallway.protocol import jsonrpc
 from hallway.protocol.versions import LEGACY_VERSIONS, MODERN_VERSIONS
 from hallway.registry.registry import Entry, Registry
@@ -161,6 +161,25 @@ class Calls(ToolsCase):
         self.assertTrue(text.startswith("red xxx"))
         self.assertIn("more characters were left out", text)
         self.assertLess(len(text), 200)
+
+    def test_room_for_the_result(self):
+        """A client can say how much its model can still read, but not ask for more."""
+
+        @tool
+        def room(ctx: Context) -> str:
+            return f"{ctx.max_text} " + "x" * 5000
+
+        client = self.client(self.tools(room, max_text=3000))
+        for wanted, expected in ((None, 3000), (1000, 1000), (9000, 3000), (7, 500)):
+            with self.subTest(wanted):
+                text = self.text(client.call_tool("room", max_text=wanted))
+                self.assertEqual(int(text.split()[0]), expected)
+                self.assertLess(len(text), expected + 200)
+        server_text = client.request(
+            "tools/call", {"name": "room", "_meta": {"hallway/max_text": "many"}}
+        )
+        self.assertTrue(self.text(server_text).startswith("3000 "))
+        self.assertEqual(run(room).text.split()[0], "20000")
 
     def test_events(self):
         server = self.tools(add, start=False)
@@ -809,6 +828,18 @@ class Application(ServerCase):
             self.assertEqual(client.call_tool("two")["structuredContent"], 2)
         with self.assertRaises(ClientError):
             client.call_tool("two")
+
+    def test_a_client_without_a_running_server(self):
+        """It says so at once instead of waiting for an answer."""
+        app = Hallway("my-app")
+        for state in ("created", "stopped"):
+            with self.subTest(state):
+                started = time.monotonic()
+                with self.assertRaisesRegex(TransportError, "not running. Start it first"):
+                    app.client().connect()
+                self.assertLess(time.monotonic() - started, 5)
+                app.start()
+                app.stop()
 
     def test_unknown_options(self):
         with self.assertRaises(TypeError):

@@ -47,6 +47,7 @@ class RequestContext:
         "id",
         "log_level",
         "long_lived",
+        "max_text",
         "meta",
         "method",
         "params",
@@ -90,6 +91,8 @@ class RequestContext:
         self.answers: dict[str, dict[str, Any]] = {}
         #: How much of what the server offers was used for it. See :mod:`.inner`.
         self.uses = [0]
+        #: How many characters the result should have at most.
+        self.max_text = 20_000
         #: Set for ``subscriptions/listen``, which does not end by itself.
         self.long_lived = False
         self._lock = threading.Lock()

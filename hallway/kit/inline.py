@@ -11,10 +11,12 @@ import threading
 
 from .. import log
 from ..errors import ControlFlow, NoAnswer, RequestCancelled, RpcError, ToolError
+from ..registry.definitions import CHANGING
 from ..registry.registry import Entry
 from ..server import inner
-from ..server.interact import MAY_ASK
+from ..server.interact import MAY_ASK, can_ask
 from .context import Context, ContextLink
+from .coroutines import must_not_wait
 from .failure import duration, explain, trace
 from .item import items_of
 
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
     from ..sandbox.needs import Needs
     from ..server.cancel import CancelToken
     from ..server.context import RequestContext
+    from .coroutines import Running
     from .item import Item
 
     Result = TypeVar("Result")
@@ -39,17 +42,24 @@ _MAX_HANGING = 3
 _LOOK_SECONDS = 0.05
 #: Lists and suggestions have to come sooner than results.
 SHORT_SECONDS = 10.0
+#: Where there is time enough for a language model.
+_MAY_THINK = MAY_ASK | {inner.HANDLE_EVENT}
 
 
 def abilities(request: RequestContext) -> frozenset[str]:
-    """What the client can be asked for, and whether the server has a model."""
-    if request.method not in MAY_ASK:
+    """What somebody can be asked for, and whether the server has a model."""
+    if request.method not in _MAY_THINK:
         return frozenset()
     wanted = (("elicitation", "form"), ("sampling", None), ("roots", None))
-    found = {name for name, mode in wanted if request.client_supports(name, mode)}
+    found = {name for name, mode in wanted if can_ask(request, name, mode)}
     if inner.MODEL in request.server.offers:
         found.add(inner.MODEL)
     return frozenset(found)
+
+
+def plugin_name(label: str) -> str:
+    """What others call a plugin: the name of its file, without the ending."""
+    return label.removesuffix(".py")
 
 
 def client_name(request: RequestContext) -> str:
@@ -58,6 +68,9 @@ def client_name(request: RequestContext) -> str:
 
 class RequestLink(ContextLink):
     """Connects a :class:`Context` with a request in the same process."""
+
+    #: The ``async`` function that does the work, if it is one.
+    _running: Running | None = None
 
     def __init__(
         self,
@@ -68,24 +81,55 @@ class RequestLink(ContextLink):
         *,
         harmless: bool = False,
         needs: Needs | None = None,
+        owner: str = "",
     ) -> None:
+        """``owner`` is the connector it belongs to, if it is not the application's own."""
         self._request = request
         self._name = name
+        self._owner = owner
         self._harmless = harmless
         self._needs = needs
         self.abilities = abilities(request)
         self.client = client_name(request)
         self.data_dir = data_dir
         self.deadline = None if seconds is None else self.now() + seconds
+        self.max_text = request.max_text
         self.is_inner = isinstance(request, inner.InnerRequest)
 
     def now(self) -> float:
         return self._request.clock.now()
 
+    def finish(self, value: Any) -> Any:
+        """``async`` functions run in the loop that all of them share."""
+        if not hasattr(value, "__await__"):
+            return value
+        self._running = running = self._request.server.coroutines.start(value)
+        remove = self._request.cancel.on_cancel(running.interrupt)
+        if self.ended:
+            running.interrupt()
+        try:
+            return running.result()
+        finally:
+            remove()
+
+    def end(self) -> None:
+        super().end()
+        if self._running is not None:
+            self._running.interrupt()
+
     def _continue(self) -> None:
         self._request.cancel.raise_if_cancelled()
         if self.ended:
             raise RequestCancelled("the time is up")
+
+    def _wait_for_others(self) -> None:
+        """Somebody else has to do something first. That may take minutes."""
+        self._continue()
+        if must_not_wait():
+            raise RuntimeError(
+                "this would stop the event loop until there is an answer. In an async function, "
+                "write: await asyncio.to_thread(ctx.ask, ...)"
+            )
 
     def progress(self, done: float, total: float | None, message: str | None) -> None:
         self._continue()
@@ -102,17 +146,26 @@ class RequestLink(ContextLink):
         self._request.server.hub.resource_updated(uri)
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        self._continue()
+        self._wait_for_others()
         try:
             return self._request.ask_client(requests)
         except NoAnswer as exc:
             raise ToolError(exc.message) from None  # the tool may do without
 
     def use(self, kind: str, key: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        self._continue()
+        self._wait_for_others()
+        by = self._owner or self._request.server.name
         if self._needs is not None:
             self._needs.check_use(kind, key, self._name)
-        return inner.use(self._request, kind, key, arguments, harmless=self._harmless)
+            by = plugin_name(self._name)
+        return inner.use(self._request, kind, key, arguments, harmless=self._harmless, by=by)
+
+
+def request_of(ctx: Context) -> RequestContext:
+    """The request behind a context, for parts of the framework that run in the server."""
+    link = ctx._link
+    assert isinstance(link, RequestLink)
+    return link._request
 
 
 def run_with_limit(
@@ -158,7 +211,7 @@ def run_with_limit(
         raise errors[0]
     if results:
         return results[0]
-    link.ended = True
+    link.end()
     abandon(thread)
     if cancel is not None:
         cancel.raise_if_cancelled()
@@ -168,11 +221,22 @@ def run_with_limit(
 class InlineTarget:
     """Carries out the calls for one item of the application."""
 
-    __slots__ = ("_hanging", "_harmless", "_item", "_seconds", "data_dir")
+    __slots__ = ("_hanging", "_harmless", "_item", "_name", "_owner", "_seconds", "data_dir")
 
-    def __init__(self, item: Item, *, data_dir: str = "", seconds: float | None = None) -> None:
+    def __init__(
+        self,
+        item: Item,
+        *,
+        data_dir: str = "",
+        seconds: float | None = None,
+        name: str = "",
+        owner: str = "",
+    ) -> None:
+        """``name`` is what others call it, if that is not its own name."""
         self._item = item
-        self._harmless = item.kind != "tool" or bool(getattr(item, "read_only", False))
+        self._name = name or item.key
+        self._owner = owner
+        self._harmless = item.kind not in CHANGING or bool(getattr(item, "read_only", False))
         self.data_dir = data_dir
         self._seconds = item.extra().get("timeout", seconds) or None
         self._hanging: list[threading.Thread] = []
@@ -181,15 +245,17 @@ class InlineTarget:
         self, params: dict[str, Any], request: RequestContext, action: str = "handle"
     ) -> dict[str, Any]:
         """Let the item do its work, or another ``action`` of an :class:`Item`."""
-        item = self._item
-        work = getattr(item, action)
+        name = self._name
+        work = getattr(self._item, action)
         seconds = self._seconds
         if seconds is not None and action != "handle":
             seconds = min(seconds, SHORT_SECONDS)
         self._hanging = [thread for thread in self._hanging if thread.is_alive()]
         if len(self._hanging) >= _MAX_HANGING:
-            raise ToolError(f"{item.key} cannot be used, because earlier calls never ended.")
-        link = RequestLink(request, item.key, self.data_dir, seconds, harmless=self._harmless)
+            raise ToolError(f"{name} cannot be used, because earlier calls never ended.")
+        link = RequestLink(
+            request, name, self.data_dir, seconds, harmless=self._harmless, owner=self._owner
+        )
         context = Context(link)
         try:
             if seconds is None:
@@ -201,10 +267,10 @@ class InlineTarget:
         except (ControlFlow, RpcError, ToolError):
             raise
         except BaseException as exc:
-            _log.warning("%s failed\n%s", item.key, trace(exc))
+            _log.warning("%s failed\n%s", name, trace(exc))
             raise ToolError(explain(exc)) from None
         if result is None:
-            raise ToolError(f"{item.key} took longer than {duration(seconds)}.")
+            raise ToolError(f"{name} took longer than {duration(seconds)}.")
         return result
 
 

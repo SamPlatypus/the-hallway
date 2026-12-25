@@ -11,8 +11,6 @@ comes from a function::
 
 from __future__ import annotations
 
-from .item import finish
-
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -54,9 +52,9 @@ def ask(function: Callable[..., Any], params: dict[str, Any], context: Context) 
     known: dict[str, Any] = {**params["arguments"], "value": params["value"], "ctx": context}
     if not required <= known.keys():
         return {"values": [], "ranked": True}  # it depends on what is not chosen yet
-    values = finish(function(**{name: known[name] for name in names if name in known}))
+    values = function(**{name: known[name] for name in names if name in known})
     found = []
-    for value in values or ():
+    for value in context._link.finish(values) or ():
         found.append(_text(value))
         if len(found) == MAX_VALUES:
             break

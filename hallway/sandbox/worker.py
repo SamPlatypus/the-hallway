@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import threading
 import time
 
 from ..errors import CannotAsk, ControlFlow, NotFound, RpcError, ToolError
@@ -23,6 +24,7 @@ from .needs import Needs
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from asyncio import AbstractEventLoop
     from collections.abc import Mapping
     from types import FrameType
     from typing import Any
@@ -64,6 +66,9 @@ class Worker:
         self._items: dict[tuple[str, str], Item] = {}
         self._memory_mb = 0
         self._data_dir = ""
+        #: For ``async`` functions. It lasts as long as this process, so that they can
+        #: use a connection again that an earlier call has opened.
+        self._loop: AbstractEventLoop | None = None
 
     def run(self) -> None:
         setup = self._channel.receive()
@@ -86,6 +91,11 @@ class Worker:
                 self._call(message)
         except (Stopped, BrokenPipeError):
             pass
+        finally:
+            if self._loop is not None:
+                from ..kit.coroutines import tidy_up
+
+                tidy_up(self._loop)
 
     # -- starting --------------------------------------------------------
 
@@ -158,6 +168,7 @@ class Worker:
             outcome["replace"] = isinstance(exc, (MemoryError, SystemExit))
         finally:
             signal.alarm(0)
+        link.end()
         for stream in (sys.stdout, sys.stderr):
             if stream is not None:
                 stream.flush()
@@ -167,6 +178,29 @@ class Worker:
         except (TypeError, ValueError, RecursionError) as exc:
             text = str(exc) if isinstance(exc, TooLarge) else f"JSON cannot express it: {exc}"
             self._channel.send({"error": text, "rss": outcome["rss"]})
+
+    def finish(self, value: Any) -> Any:
+        """What a function returned. Runs it if it is ``async``."""
+        if not hasattr(value, "__await__"):
+            return value
+        import asyncio
+
+        from ..kit.coroutines import dispose
+
+        async def wait() -> Any:
+            return await value
+
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+        task = self._loop.create_task(wait())
+        try:
+            return self._loop.run_until_complete(task)
+        finally:
+            if not task.done():  # it was interrupted, and may have to tidy up
+                task.cancel()
+                self._loop.run_until_complete(asyncio.wait([task]))
+            dispose(value)
 
     def _arm(self, seconds: float | None) -> None:
         """Make sure that this process ends even if the server is gone."""
@@ -201,22 +235,36 @@ class _Link(ContextLink):
         self._throttle = Throttle(_PROGRESS_INTERVAL)
         self.abilities = frozenset(message["abilities"])
         self.client = message["client"]
+        self.max_text = message["max_text"]
         self.is_inner = message["inner"]
         self.data_dir = worker._data_dir
+        #: One question after the other, even if several threads have some.
+        self._asking = threading.Lock()
         if self._seconds is not None:
             self.deadline = time.monotonic() + self._seconds
 
+    def finish(self, value: Any) -> Any:
+        return self._worker.finish(value)
+
+    def end(self) -> None:
+        with self._asking:  # nobody else may read what the server says next
+            super().end()
+
+    def _tell(self, message: dict[str, Any]) -> None:
+        if not self.ended:  # a thread may still be busy after the function has returned
+            self._channel.send(message)
+
     def progress(self, done: float, total: float | None, message: str | None) -> None:
         if self._throttle.allows() or (total is not None and done >= total):
-            self._channel.send({"progress": [done, total, message]})
+            self._tell({"progress": [done, total, message]})
 
     def log(self, level: str, data: Any) -> None:
         from ..kit.content import plain
 
-        self._channel.send({"log": [level, plain(data)]})
+        self._tell({"log": [level, plain(data)]})
 
     def updated(self, uri: str) -> None:
-        self._channel.send({"updated": uri})
+        self._tell({"updated": uri})
 
     def ask(self, requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return self._request({"ask": requests})
@@ -226,15 +274,18 @@ class _Link(ContextLink):
 
     def _request(self, message: dict[str, Any]) -> dict[str, Any]:
         """Let the server do something."""
-        signal.alarm(0)
-        self._channel.send(message)
-        reply = self._channel.receive()
-        if reply is None:
-            raise Stopped
-        if self.deadline is not None:
-            # The time that a person or a language model needs does not count.
-            self.deadline += reply.get("waited", 0.0)
-        self._worker._arm(self._seconds)
+        with self._asking:
+            if self.ended:
+                raise Stopped
+            signal.alarm(0)
+            self._channel.send(message)
+            reply = self._channel.receive()
+            if reply is None:
+                raise Stopped
+            if self.deadline is not None:
+                # The time that a person or a language model needs does not count.
+                self.deadline += reply.get("waited", 0.0)
+            self._worker._arm(self._seconds)
         if "answer" in reply:
             answer: dict[str, Any] = reply["answer"]
             return answer

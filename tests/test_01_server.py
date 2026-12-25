@@ -70,7 +70,7 @@ class Pool(unittest.TestCase):
                 running -= 1
 
         for _ in range(10):
-            self.assertTrue(pool.submit(heavy, heavy=True))
+            self.assertTrue(pool.submit(heavy, lane="heavy"))
         self.assertTrue(pool.submit(done.set))
         self.assertTrue(done.wait(5))
         wait_until(lambda: pool.stats()["heavy_running"] == 2)
@@ -89,17 +89,18 @@ class Pool(unittest.TestCase):
 
             return run
 
+        lanes = ("light", "heavy", "background")
         for number in range(500):
-            self.assertTrue(pool.submit(task(number), heavy=number % 2 == 0))
+            self.assertTrue(pool.submit(task(number), lane=lanes[number % 3]))
         wait_until(lambda: len(seen) == 500)
         self.assertEqual(sorted(seen), list(range(500)))
 
     def test_queue_limit(self):
         pool = self.pool(light=1, heavy=1, max_queue=2)
         started, release = threading.Event(), threading.Event()
-        pool.submit(lambda: (started.set(), release.wait()), heavy=True)
+        pool.submit(lambda: (started.set(), release.wait()), lane="heavy")
         started.wait(5)
-        self.assertEqual([pool.submit(release.wait, heavy=True) for _ in range(3)], [1, 1, 0])
+        self.assertEqual([pool.submit(release.wait, lane="heavy") for _ in range(3)], [1, 1, 0])
         release.set()
 
     def test_idle_threads_exit(self):
@@ -114,11 +115,27 @@ class Pool(unittest.TestCase):
         pool = self.pool(light=1, heavy=1)
         release = threading.Event()
         for _ in range(3):
-            pool.submit(release.wait, heavy=True)
+            pool.submit(release.wait, lane="heavy")
         wait_until(lambda: pool.stats()["heavy_running"] == 1)
         pool.set_heavy_limit(3)
         wait_until(lambda: pool.stats()["heavy_running"] == 3)
         release.set()
+
+    def test_the_background_has_threads_of_its_own(self):
+        """Handlers of events keep nobody from calling a tool, and the other way round."""
+        for busy, free in (("background", "heavy"), ("heavy", "background")):
+            with self.subTest(busy):
+                pool = self.pool(light=1, heavy=2, background=2)
+                release, done = threading.Event(), threading.Event()
+                for _ in range(5):
+                    pool.submit(release.wait, lane=busy)
+                pool.submit(done.set, lane=free)
+                self.assertTrue(done.wait(5))
+                wait_until(lambda: pool.stats()["running"] == 2)
+                self.assertEqual(pool.stats()["queued"], 3)
+                pool.set_heavy_limit(1)  # which also counts for the background
+                release.set()
+                wait_until(lambda: pool.stats()["queued"] == 0)
 
     def test_without_threads(self):
         """A task that nobody can do must not wait for ever."""
@@ -1021,6 +1038,49 @@ class Negotiation(ServerCase):
         with self.assertRaisesRegex(ClientError, "not answered within"):
             client.request("x/slow", timeout=0.05)
         self.assertTrue(cancelled.wait(5))  # the server was told
+
+    def test_cancelled_at_the_wrong_moment(self):
+        """Before the request has been sent, or while it is."""
+        server = self.server()
+        begun, cancelled = [], threading.Event()
+
+        def slow(ctx, params):
+            begun.append(params)
+            if ctx.cancel.wait(10):
+                cancelled.set()
+            return {}
+
+        server.method("x/slow", slow)
+        client = self.client(server)
+        token = CancelToken()
+        token.cancel()
+        with self.assertRaises(RequestCancelled):
+            client.request("x/slow", cancel=token)
+        self.assertEqual(begun, [])
+
+        token, send = CancelToken(), client._link.send
+
+        def cancel_first(payload, message):
+            token.cancel()
+            send(payload, message)
+
+        client._link.send = cancel_first
+        with self.assertRaises(RequestCancelled):
+            client.request("x/slow", cancel=token)
+        # The server may not have begun yet. Otherwise it knows that it can stop.
+        self.assertTrue(cancelled.wait(1) or not begun)
+
+    def test_the_server_ends(self):
+        """A client in the same process learns it, too."""
+        server, lost = self.server(), []
+        client = Client.in_process(server, on_lost=lost.append).connect()
+        self.addCleanup(client.close)
+        self.assertTrue(client.is_open)
+        server.stop()
+        wait_until(lambda: not client.is_open)
+        self.assertEqual(lost, ["the connection was closed"])
+        with self.assertRaisesRegex(ClientError, "the connection was closed"):
+            client.list_tools()
 
 
 if __name__ == "__main__":

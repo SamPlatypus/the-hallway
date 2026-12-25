@@ -31,6 +31,8 @@ class ContextLink:
     data_dir = ""
     #: When the time is up, compared with :meth:`now`.
     deadline: float | None = None
+    #: How many characters the result of a tool may have.
+    max_text = 20_000
     #: Whether a prompt or another tool wants the result, and not a client.
     is_inner = False
     #: Set when nobody waits for the result any more.
@@ -39,6 +41,16 @@ class ContextLink:
     def now(self) -> float:
         """The time. It may stand still while somebody else has to think."""
         return time.monotonic()
+
+    def finish(self, value: Any) -> Any:
+        """What a function returned. If it was ``async``, wait for it."""
+        from .item import finish
+
+        return finish(value)
+
+    def end(self) -> None:
+        """Nobody waits for the result any more."""
+        self.ended = True
 
     def progress(self, done: float, total: float | None, message: str | None) -> None:
         raise NotImplementedError
@@ -82,6 +94,14 @@ class Context:
         """Seconds until the call is ended, or None if there is no limit."""
         deadline = self._link.deadline
         return None if deadline is None else max(0.0, deadline - self._link.now())
+
+    @property
+    def max_text(self) -> int:
+        """How many characters the result of a tool may have. The rest is cut off.
+
+        A tool that knows what matters can choose better than that.
+        """
+        return self._link.max_text
 
     @property
     def client(self) -> str:
@@ -157,6 +177,19 @@ class Context:
         from .reply import from_prompt
 
         return from_prompt(self._link.use("prompt", prompt, plain(arguments)))
+
+    def emit(self, event: str, /, **data: Any) -> None:
+        """Tell everybody that something has happened: ``ctx.emit("lamp.on", room="kitchen")``.
+
+        Functions marked with ``@on("lamp.on")`` are called soon afterwards, also
+        in other plugins, and other programs can hear about it. Whatever says that
+        it only reads cannot send events. The plugin ``lamp.py`` may send everything
+        that begins with ``lamp.``; anything else it has to declare:
+        ``NEEDS = {"events": [name]}``.
+        """
+        from .content import plain
+
+        self._link.use("event", event, plain(data))
 
     # -- asking ----------------------------------------------------------
 

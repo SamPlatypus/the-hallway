@@ -145,6 +145,7 @@ class PluginTarget:
             "seconds": seconds,
             "abilities": sorted(abilities(request)),
             "client": client_name(request),
+            "max_text": request.max_text,
             "inner": isinstance(request, InnerRequest),
             "harmless": self._harmless,
         }

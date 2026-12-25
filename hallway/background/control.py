@@ -10,9 +10,10 @@ import subprocess
 import time
 
 from ..config import own_environment
+from ..connectors import VIA_VARIABLE
 from ..errors import HallwayError
 from ..home import Home
-from . import READY_VARIABLE, RESTART, STATUS, command
+from . import READY_VARIABLE, REFRESH, RESTART, STATUS, command
 from .lock import holder
 from .logfile import last_lines, open_log
 
@@ -44,6 +45,9 @@ def start(home: str | None = None, *, level: str | None = None) -> bool:
     reader, writer = os.pipe()
     output = open_log(place.log)
     before = os.fstat(output).st_size
+    environment = {**own_environment(), READY_VARIABLE: str(writer)}
+    # It outlives the server that may have started this process, and serves others.
+    environment.pop(VIA_VARIABLE, None)
     try:
         process = subprocess.Popen(
             command(place, "--foreground", *(["--log", level] if level else [])),
@@ -51,7 +55,7 @@ def start(home: str | None = None, *, level: str | None = None) -> bool:
             stdout=output,
             stderr=output,
             cwd=place.path,
-            env={**own_environment(), READY_VARIABLE: str(writer)},
+            env=environment,
             pass_fds=(writer,),
             start_new_session=True,  # so it outlives the terminal
         )
@@ -62,30 +66,34 @@ def start(home: str | None = None, *, level: str | None = None) -> bool:
         os.close(writer)
         os.close(output)
     answer = _read(reader, START_SECONDS)
-    if "pid" in answer:
+    if answer and "pid" in answer:
         process.returncode = 0  # it is meant to go on without this process
         return True
     if holder(place.lock) not in (None, process.pid):
         process.wait()
         return False  # somebody else was faster
-    if "error" not in answer and process.poll() is None:
+    if answer is None:
         process.kill()
-        answer["error"] = f"it was not ready after {START_SECONDS:.0f} seconds"
-    process.wait()
+        answer = {"error": f"it was not ready after {START_SECONDS:.0f} seconds"}
+    try:
+        process.wait(STOP_SECONDS)  # it has closed its files, so it is about to end
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
     lines = last_lines(place.log, 8, after=before)
     why = answer.get("error") or "\n".join(lines) or f"it ended with {process.returncode}"
     raise HallwayError(f"the server did not start: {why}")
 
 
-def _read(fd: int, seconds: float) -> dict[str, Any]:
-    """What the server reports. Empty if it ended without a word."""
+def _read(fd: int, seconds: float) -> dict[str, Any] | None:
+    """What the server reports. Empty if it ended without a word, None if it takes too long."""
     deadline = time.monotonic() + seconds
     data = b""
     with open(fd, "rb", buffering=0) as pipe:
         while True:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([pipe], [], [], left)[0]:
-                return {}
+                return None
             piece = pipe.read(4096)
             if not piece:
                 break
@@ -158,6 +166,21 @@ def status(home: str | None = None) -> dict[str, Any] | None:
     if answer is None:
         return {"pid": pid} if holder(place.lock) == pid else None
     return answer
+
+
+def refresh(name: str, home: str | None = None) -> bool:
+    """Have the server ask a connector what it offers now. False if it is not running.
+
+    Raises :class:`HallwayError` if the connector does not work.
+    """
+    if holder(Home(home).lock) is None:
+        return False
+    try:
+        with client(home, timeout=10.0) as asking:
+            asking.request(REFRESH, {"name": name}, timeout=120.0)
+    except HallwayError as exc:
+        raise HallwayError(getattr(exc, "message", None) or str(exc)) from None
+    return True
 
 
 def _request(home: str | None, method: str) -> dict[str, Any] | None:

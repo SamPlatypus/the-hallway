@@ -121,6 +121,13 @@ class Plugins(PluginCase):
             self.assertEqual(result["structuredContent"], ["me", folder, "in time", count])
         self.assertFails(client.call_tool("wait", {"days": 0}), '"day"', "days")
 
+    def test_room_for_the_result(self):
+        self.write("demo.py", "@tool\ndef room(ctx) -> str:\n    return str(ctx.max_text)")
+        client = self.client(self.start())
+        for wanted, expected in ((None, "20000"), (900, "900"), (900_000, "20000")):
+            with self.subTest(wanted):
+                self.assertEqual(self.text(client.call_tool("room", max_text=wanted)), expected)
+
     def test_failures(self):
         self.write(
             "demo.py",

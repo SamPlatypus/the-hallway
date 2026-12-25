@@ -12,9 +12,11 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from hallway import Limits, Server, log
 from hallway.client import Client
+from hallway.device import termux
 from hallway.protocol import versions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -266,6 +268,25 @@ def in_thread(function, *args):
         return outcome["value"]
 
     return result
+
+
+def pretend_programs(case, **scripts):
+    """Put shell scripts into the PATH until the test ends. Returns their folder.
+
+    ``termux_toast='echo "$@"'`` is the program ``termux-toast``.
+    """
+    folder = case.tempdir()
+    for name, script in scripts.items():
+        path = os.path.join(folder, name.replace("_", "-"))
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(f"#!/bin/sh\n{script}\n")
+        os.chmod(path, 0o755)
+    paths = f"{folder}{os.pathsep}{os.environ['PATH']}"
+    change = mock.patch.dict(os.environ, {"PATH": paths, "TMPDIR": folder})
+    change.start()
+    case.addCleanup(change.stop)
+    case.addCleanup(termux.forget_silence)
+    return folder
 
 
 def python_command(code):

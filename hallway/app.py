@@ -5,8 +5,12 @@ from __future__ import annotations
 import os
 
 from . import __version__
+from .chat.approval import ChatSettings
+from .connectors.manager import Connectors
+from .device import owner
 from .device.governor import Governor
 from .device.paths import expand_path
+from .events.bus import EventBus
 from .home import Home
 from .prompts.bridge import PromptTools
 from .prompts.feature import Prompts
@@ -21,6 +25,7 @@ from .tools.feature import Tools
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from asyncio import AbstractEventLoop
     from collections.abc import Callable, Iterable
     from typing import Any, TypeVar, overload
 
@@ -29,6 +34,7 @@ if TYPE_CHECKING:
     from .device.model import LocalModel
     from .manifest import Manifest
     from .server.core import Limits
+    from .transport.http import HttpTransport
 
     Function = TypeVar("Function", bound=Callable[..., Any])
 
@@ -52,7 +58,8 @@ class Hallway:
     and remembers what the user has switched off. With :attr:`share`, clients can
     read files, databases and more. The parts can be changed before the server
     starts: :attr:`server`, :attr:`registry`, :attr:`sandbox`, :attr:`tools`,
-    :attr:`resources`, :attr:`prompts` and :attr:`governor`.
+    :attr:`resources`, :attr:`prompts`, :attr:`events`, :attr:`connectors` and
+    :attr:`governor`.
     """
 
     def __init__(
@@ -72,6 +79,7 @@ class Hallway:
         limits: Limits | None = None,
         sandbox: Sandbox | None = None,
         governor: Governor | bool = True,
+        ask_by_notification: bool = True,
         **tool_options: Any,
     ) -> None:
         """
@@ -81,8 +89,10 @@ class Hallway:
         :class:`LocalModel`. ``builtin`` adds the tools ``now`` and
         ``calculate``. ``resource_tools`` lets clients that only know tools read
         resources too. ``governor`` goes easy on a phone whose battery or memory is
-        running out. ``tool_options`` are those of :class:`Tools`, such as
-        ``max_text`` and ``calls_per_minute``.
+        running out. ``ask_by_notification`` shows the question of a tool as a
+        notification of the phone if the client cannot ask the user.
+        ``tool_options`` are those of :class:`Tools`, such as ``max_text`` and
+        ``calls_per_minute``.
         """
         self.home = None if home is None else Home(home)
         self.server = Server(
@@ -93,7 +103,9 @@ class Hallway:
             instructions=instructions,
             limits=limits,
             secret=None if self.home is None else self.home.read_secret,
+            identity=None if self.home is None else self.home.read_identity,
         )
+        self.ask_by_notification(ask_by_notification)
         self.registry = Registry(None if self.home is None else self.home.registry)
         self.server.mount(self.registry)
         self.sandbox = sandbox or Sandbox()
@@ -122,11 +134,32 @@ class Hallway:
         self.server.mount(self.prompts)
         self.server.mount(PromptTools(self.prompts, max_text=self.tools.max_text))
         self.server.mount(Completion(self.registry))
+        #: Tells everybody what has happened.
+        self.events = EventBus(
+            self.registry,
+            None if self.home is None else self.home.events,
+            timeout=tool_options.get("timeout", 30.0),
+            data_dir=data_dir,
+            resources=self.resources,
+        )
+        #: What is plugged in: other servers, programs, devices.
+        self.connectors = Connectors(
+            self.registry,
+            self.events,
+            self.resources,
+            kinds_folder="" if self.home is None else self.home.connectors,
+            data="" if self.home is None else os.path.join(self.home.data, "_connectors"),
+        )
+        # In this order, so that nobody misses the first event of a connector, or the last.
+        self.server.mount(self.events)
+        self.server.mount(self.connectors)
         #: The language model that answers the steps of prompts, if there is one.
         self.model: LocalModel | None = None
         self.use_model(model)
         #: What ``config.json`` says, if this server follows it.
         self.manifest: Manifest | None = None
+        #: What the language model may do in a chat. See :mod:`hallway.chat`.
+        self.chat = ChatSettings()
         #: Shares folders, databases, web services and facts about the phone.
         self.share = Sharing(
             self.tools,
@@ -158,6 +191,10 @@ class Hallway:
 
         return build(home, adjust=adjust, **options)
 
+    def ask_by_notification(self, wanted: bool = True) -> None:
+        """Whether the owner of the phone answers what a client cannot ask."""
+        self.server.owner = owner if wanted else None
+
     def use_model(self, model: str | LocalModel | None) -> None:
         """Let another language model answer the steps of prompts, or none at all."""
         from .server import inner
@@ -171,6 +208,18 @@ class Hallway:
             self.server.offers.pop(inner.MODEL, None)
         else:
             model.install(self.server)
+
+    def language_model(self) -> LocalModel:
+        """The model for a chat: :attr:`model`, or else the one at the usual address."""
+        from .device.model import LocalModel
+
+        if self.model is not None:
+            return self.model
+        if self.manifest is not None and self.home is not None:
+            from .manifest import model_of
+
+            return model_of(self.manifest.config, self.home)
+        return LocalModel()
 
     def _add_folders(self, plugins: list[str], prompts: list[str]) -> None:
         if plugins:
@@ -253,13 +302,36 @@ class Hallway:
 
             return decorate if function is None else decorate(function)
 
+    if TYPE_CHECKING:
+
+        def on(self, *events: str, **options: Any) -> Callable[[Function], Function]: ...
+
+    else:
+
+        def on(self, *events, **options):
+            """Call a function whenever something happens: ``@app.on("lamp.*")``.
+
+            The options are those of :func:`hallway.on`. Send events with
+            ``app.events.emit("lamp.on", room="kitchen")``.
+            """
+            from .events.handler import Handler
+
+            def decorate(function):
+                self.events.add(Handler(function, events, **options))
+                return function
+
+            return decorate
+
     # -- running ---------------------------------------------------------
 
     def start(self) -> None:
         """Start serving. Add transports to :attr:`server` before."""
+        self._start(None)
+
+    def _start(self, loop: AbstractEventLoop | None) -> None:
         if self.home is not None:
             self.home.create()
-        self.server.start()
+        self.server.start(loop)
 
     def stop(self) -> None:
         self.server.stop()
@@ -270,6 +342,23 @@ class Hallway:
 
     def __exit__(self, *_: object) -> None:
         self.stop()
+
+    async def __aenter__(self) -> Hallway:
+        """Start serving without blocking the event loop.
+
+        The ``async`` functions of the application run in this loop then, so they can
+        use whatever it has. See :mod:`hallway.aio`.
+        """
+        from .aio import running_loop, to_the_end
+
+        loop = running_loop()
+        await to_the_end(lambda: self._start(loop), undo=self.stop)
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        from .aio import to_the_end
+
+        await to_the_end(self.stop)
 
     def run(self, *, reload_on_hangup: bool = False) -> int:
         """Serve until a signal arrives or the client is gone.
@@ -283,6 +372,30 @@ class Hallway:
 
             self.server.add_transport(StdioTransport())
         return self.server.run(reload_on_hangup=reload_on_hangup)
+
+    def http(
+        self, port: int | None = None, *, required: bool = True, **options: Any
+    ) -> HttpTransport:
+        """Let other apps on this device connect. Call it before the server starts.
+
+        They find MCP at ``/mcp``, plain addresses for everything else at
+        ``/api``, and at ``/v1`` a language model that uses the tools of this
+        server. The options are those of :class:`HttpTransport`: at least a
+        ``token``, or ``allow_anonymous=True``. If it is not ``required``, the
+        server also starts if the port is taken.
+        """
+        from .chat.completions import ChatApi
+        from .events.http import EventApi
+        from .transport.http import DEFAULT_PORT, HttpTransport
+        from .transport.rest import RestApi
+
+        transport = HttpTransport(port=DEFAULT_PORT if port is None else port, **options)
+        api = RestApi(self.registry)
+        EventApi(self.events).install(api)
+        api.install(transport)
+        ChatApi(self).install(transport)
+        self.server.add_transport(transport, required=required)
+        return transport
 
     def client(self, **options: Any) -> Client:
         """A client inside this process, to use as a context manager."""

@@ -30,11 +30,15 @@ from .reactor import Acceptor, Channel, Reactor, Timer, close_channels
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable
+    from collections.abc import Callable, Hashable, Iterable
     from typing import Any
 
     from ..server.connection import Connection
     from ..server.core import Server
+
+    #: Serves everything below an address. Called on the thread of the network,
+    #: so it must not wait for anything.
+    Route = Callable[["Exchange"], None]
 
 _log = log.get("http")
 
@@ -46,7 +50,8 @@ _LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "[::1]"})
 _NAME_HEADER_SOURCE = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
 _SENTINEL = re.compile(r"=\?base64\?(.*)\?=", re.DOTALL)
 _ALLOWED_REQUEST_HEADER = re.compile(
-    r"accept|authorization|content-type|last-event-id|mcp-[a-z0-9!#$%&'*+.^_`|~-]+", re.IGNORECASE
+    r"accept|authorization|content-type|last-event-id|(mcp|x-stainless)-[a-z0-9!#$%&'*+.^_`|~-]+",
+    re.IGNORECASE,
 )
 
 # Statuses for errors found before a handler ran.
@@ -148,15 +153,31 @@ class HttpTransport(Transport):
         self.idle_seconds = idle_seconds
         self.request_seconds = request_seconds
         self.server: Server | None = None
+        #: What else can be reached besides MCP: by the beginning of the path.
+        self.routes: dict[str, Route] = {}
         self.sessions: dict[str, _Session] = {}
         self._reactor = Reactor()  # replaced by the server's when it starts
         self._acceptor: Acceptor | None = None
         self._clients: set[_HttpClient] = set()
 
     @property
-    def url(self) -> str:
+    def origin(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"http://{host}:{self.port}{self.path}"
+        return f"http://{host}:{self.port}"
+
+    @property
+    def url(self) -> str:
+        return self.origin + self.path
+
+    def exchange(self, client: _HttpClient, request: HttpRequest) -> Exchange:
+        """Who answers a request: MCP, a route, or nobody."""
+        path = request.path.rstrip("/")
+        if path == self.path.rstrip("/"):
+            return _McpExchange(client, request)
+        for start, route in self.routes.items():
+            if path == start or path.startswith(f"{start}/"):
+                return Exchange(client, request, route)
+        return Exchange(client, request, None)
 
     def endpoint(self) -> dict[str, str]:
         return {"type": "http", "url": self.url}
@@ -291,7 +312,7 @@ class _Session:
         # 128 random bits, hex encoded: unguessable and header safe.
         self.id = os.urandom(16).hex()
         self.last_used = time.monotonic()
-        self.stream: _Exchange | None = None
+        self.stream: _McpExchange | None = None
         self.exchanges = 0
         self.connection: Connection = Connection(
             transport.server,
@@ -334,7 +355,7 @@ class _HttpClient:
         self.transport = transport
         self.reactor = transport._reactor
         self.parser = RequestParser(max_body=transport.server.limits.max_message_bytes)
-        self.exchange: _Exchange | None = None
+        self.exchange: Exchange | None = None
         self.last_active = time.monotonic()
         self.closing = False
         self._receiving = False
@@ -395,7 +416,7 @@ class _HttpClient:
             return
         self._receiving = False
         self._arm(None)
-        exchange = _Exchange(self, request)
+        exchange = self.transport.exchange(self, request)
         self.exchange = exchange
         try:
             exchange.handle()
@@ -452,47 +473,50 @@ class _HttpClient:
             exchange.disconnected()
 
 
-class _Exchange(Sink):
+class Exchange(Sink):
     """One HTTP request and its response.
 
-    The response starts undecided. If the final message is the first one to be
-    sent, it becomes a plain JSON body. If a notification comes first, or the
-    result takes several seconds, it becomes an event stream.
-
-    :meth:`send` may be called from any thread; everything else runs on the
-    reactor thread.
+    The transport checks who asks. Then a :data:`Route` answers, now or later:
+    with :meth:`reply`, or with an event stream, which begins with the first
+    :meth:`write` and ends with :meth:`finish`. These may be called from any
+    thread; everything else belongs to the thread of the network.
     """
 
-    shared = False
+    #: Which methods there are besides OPTIONS.
+    methods = "GET, POST"
 
-    def __init__(self, client: _HttpClient, request: HttpRequest) -> None:
+    def __init__(self, client: _HttpClient, request: HttpRequest, route: Route | None) -> None:
         self.client = client
         self.transport = client.transport
         self.reactor = client.reactor
         self.request = request
-        self.can_stream = request.accepts(SSE)
-        self.modern = False
         self.streaming = False
         self.done = False
-        self.session: _Session | None = None
-        self.connection: Connection | None = None
+        #: Called once when nobody waits for the response any more, whether it
+        #: was complete or not.
+        self.on_close: Callable[[], object] | None = None
+        self._route = route
         self._outbox = Outbox(wake=self._wake)
-        self._final: tuple[bytes | None, int | None, bool] | None = None
+        self._final: tuple[int, str | None, bytes | None] | None = None
         self._scheduled = False
         self._timer: Timer | None = None
         self._extra_headers: list[tuple[str, str]] = []
         self._last_write = 0.0
 
-    # -- routing ---------------------------------------------------------
+    @property
+    def server(self) -> Server:
+        assert self.transport.server is not None
+        return self.transport.server
+
+    # -- checking the request --------------------------------------------
 
     def handle(self) -> None:
         request, transport = self.request, self.transport
         if request.path == "/healthz" and request.method in ("GET", "HEAD"):
             transport.check_access(request)
-            self._reply(200, "text/plain; charset=utf-8", b"ok\n")
+            self._respond(200, "text/plain; charset=utf-8", b"ok\n")
             return
-        if request.path.rstrip("/") != transport.path.rstrip("/"):
-            raise HttpError(404, "there is nothing at this path")
+        serve = self._serving()
         transport.check_access(request)
         origin = request.headers.get("origin")
         if origin is not None:
@@ -507,15 +531,14 @@ class _Exchange(Sink):
         if not transport.check_token(request):
             self._extra_headers.append(("WWW-Authenticate", 'Bearer realm="hallway"'))
             raise HttpError(401, "a valid bearer token is required")
-        if request.method == "POST":
-            self._post()
-        elif request.method == "GET" and transport.legacy:
-            self._open_session_stream()
-        elif request.method == "DELETE" and transport.legacy:
-            self._require_session().close("the client ended the session")
-            self._reply(204)
-        else:
-            raise HttpError(405, "use POST")
+        serve()
+
+    def _serving(self) -> Callable[[], None]:
+        """What answers the request once it was checked."""
+        route = self._route
+        if route is None:
+            raise HttpError(404, "there is nothing at this path")
+        return lambda: route(self)
 
     def _preflight(self) -> None:
         """Answer a browser that asks whether a cross-origin request is allowed."""
@@ -523,21 +546,226 @@ class _Exchange(Sink):
         names = [name.strip() for name in wanted.split(",") if name.strip()]
         allowed = [name for name in names if _ALLOWED_REQUEST_HEADER.fullmatch(name)]
         self._extra_headers += [
-            ("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS"),
+            ("Access-Control-Allow-Methods", f"{self.methods}, OPTIONS"),
             ("Access-Control-Allow-Headers", ", ".join(allowed) or "Content-Type"),
             ("Access-Control-Max-Age", "600"),
         ]
         if self.request.headers.get("access-control-request-private-network") == "true":
             self._extra_headers.append(("Access-Control-Allow-Private-Network", "true"))
-        self._reply(204)
+        self._respond(204)
+
+    def check_json(self) -> None:
+        """Refuse a body of another type.
+
+        A page from another site can only send other types without asking first.
+        Insisting on JSON therefore keeps such pages out.
+        """
+        media_type = self.request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if media_type != JSON:
+            raise HttpError(415, "the Content-Type must be application/json")
+
+    def add_header(self, name: str, value: str) -> None:
+        """Add a header to the response, before it is sent."""
+        self._extra_headers.append((name, value))
+
+    # -- answering, from any thread --------------------------------------
+
+    def reply(self, status: int, body: bytes, content_type: str = JSON) -> None:
+        """Send a complete response."""
+        self._final = (status, content_type, body)
+        self._wake()
+
+    def write(self, data: bytes, *, key: Hashable | None = None, droppable: bool = False) -> bool:
+        """Send a part of an event stream. False if nobody reads it any more.
+
+        See :class:`~hallway.transport.framing.Outbox` for ``key`` and
+        ``droppable``.
+        """
+        return not self.done and self._outbox.put(data, key=key, droppable=droppable)
+
+    def finish(self) -> None:
+        """End an event stream, or the request without any response."""
+        self._final = (204, None, None)
+        self._wake()
+
+    def _wake(self) -> None:
+        if not self._scheduled:
+            self._scheduled = True
+            self.reactor.call(self.flush)
+
+    # -- writing the response --------------------------------------------
+
+    def _frame(self, payload: bytes) -> bytes:
+        """What a queued message looks like in an event stream."""
+        return payload
+
+    def flush(self) -> None:
+        """Move queued messages to the socket, as far as the client keeps up."""
+        self._scheduled = False
+        if self.done:
+            return
+        final = self._final
+        if final is None and self.client.channel.backlog > Channel.HIGH_WATER:
+            return  # called again when the backlog has shrunk
+        waiting = self._outbox.take()
+        if waiting:
+            if not self.streaming:
+                self.start_stream()
+            self._write_stream(b"".join(self._frame(payload) for payload in waiting))
+        if final is None:
+            return
+        status, content_type, payload = final
+        if self.streaming:
+            if payload is not None:
+                self._write_stream(self._frame(payload))
+            self.end()
+        else:
+            self._respond(status, content_type, payload or b"")
+
+    def start_stream(self) -> None:
+        """Begin an event stream. Belongs to the thread of the network."""
+        self.streaming = True
+        if self._timer is not None:
+            self._timer.cancel()
+        headers = [
+            ("Content-Type", SSE),
+            ("Cache-Control", "no-cache, no-transform"),
+            ("X-Accel-Buffering", "no"),
+        ]
+        if self._chunked:
+            headers.append(("Transfer-Encoding", "chunked"))
+        headers.append(("Connection", "keep-alive" if self._keep_alive else "close"))
+        self.client.channel.write(http1.head(200, headers + self._extra_headers))
+        # Lets the client see that the stream is open before anything happens.
+        self._write_stream(http1.SSE_COMMENT)
+        self._schedule_keepalive()
+
+    @property
+    def _chunked(self) -> bool:
+        return self.request.version >= (1, 1)
+
+    @property
+    def _keep_alive(self) -> bool:
+        return self.request.keep_alive and self._chunked and not self.client.closing
+
+    def _write_stream(self, data: bytes) -> None:
+        self._last_write = time.monotonic()
+        self.client.channel.write(http1.chunk(data) if self._chunked else data)
+
+    def _schedule_keepalive(self) -> None:
+        interval = self.transport.keepalive_seconds
+        if interval > 0:
+            self._timer = self.reactor.later(interval, self._keepalive)
+
+    def _keepalive(self) -> None:
+        if self.done:
+            return
+        if time.monotonic() - self._last_write >= self.transport.keepalive_seconds * 0.5:
+            self._write_stream(http1.SSE_COMMENT)
+        self._schedule_keepalive()
+
+    def _respond(self, status: int, content_type: str | None = None, body: bytes = b"") -> None:
+        """Send a complete response that is not a stream."""
+        if self.done:
+            return
+        headers = []
+        if content_type is not None:
+            headers.append(("Content-Type", content_type))
+        if status != 204:
+            headers.append(("Content-Length", str(len(body))))
+        if status == 503:
+            headers.append(("Retry-After", "1"))
+        if status == 405:
+            headers.append(("Allow", self.methods))
+        headers.append(("Cache-Control", "no-store"))
+        keep_alive = self.request.keep_alive and not self.client.closing
+        headers.append(("Connection", "keep-alive" if keep_alive else "close"))
+        data = http1.head(status, headers + self._extra_headers)
+        if self.request.method != "HEAD":
+            data += body
+        self.client.channel.write(data)
+        self._finished(keep_alive)
+
+    def reply_error(self, exc: HttpError) -> None:
+        """Refuse the request."""
+        if self.streaming:
+            self.end()
+        else:
+            self._respond(exc.status, JSON, self._describe(exc))
+
+    def _describe(self, exc: HttpError) -> bytes:
+        return jsonrpc.encode({"error": {"message": exc.detail}})
+
+    # -- the end ---------------------------------------------------------
+
+    def end(self) -> None:
+        """Finish a stream."""
+        if self.done:
+            return
+        if self.streaming and self._chunked:
+            self.client.channel.write(http1.LAST_CHUNK)
+        self._finished(self.streaming and self._keep_alive)
+
+    def _finished(self, keep_alive: bool) -> None:
+        self._release()
+        self.client.exchange_done(keep_alive)
+
+    def disconnected(self) -> None:
+        """The client hung up before the response was complete."""
+        if not self.done:
+            self._release()
+
+    def _release(self) -> None:
+        self.done = True
+        self._outbox.close()
+        if self._timer is not None:
+            self._timer.cancel()
+        close, self.on_close = self.on_close, None
+        if close is not None:
+            close()
+
+
+class _McpExchange(Exchange):
+    """A request to the endpoint of MCP, and its response.
+
+    The response starts undecided. If the final message is the first one to be
+    sent, it becomes a plain JSON body. If a notification comes first, or the
+    result takes several seconds, it becomes an event stream.
+    """
+
+    shared = False
+
+    def __init__(self, client: _HttpClient, request: HttpRequest) -> None:
+        super().__init__(client, request, None)
+        self.can_stream = request.accepts(SSE)
+        self.modern = False
+        self.session: _Session | None = None
+        self.connection: Connection | None = None
+
+    @property
+    def methods(self) -> str:  # type: ignore[override]
+        return "POST, GET, DELETE" if self.transport.legacy else "POST"
+
+    # -- routing ---------------------------------------------------------
+
+    def _serving(self) -> Callable[[], None]:
+        return self._serve
+
+    def _serve(self) -> None:
+        request, transport = self.request, self.transport
+        if request.method == "POST":
+            self._post()
+        elif request.method == "GET" and transport.legacy:
+            self._open_session_stream()
+        elif request.method == "DELETE" and transport.legacy:
+            self._require_session().close("the client ended the session")
+            self._respond(204)
+        else:
+            raise HttpError(405, "use POST")
 
     def _post(self) -> None:
         request = self.request
-        # A page from another site can only send other content types without
-        # asking first. Insisting on JSON therefore keeps such pages out.
-        media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-        if media_type != JSON:
-            raise HttpError(415, "the Content-Type must be application/json")
+        self.check_json()
         if not request.accepts(JSON) and not request.accepts(SSE):
             raise HttpError(406, "the client must accept application/json and text/event-stream")
         try:
@@ -559,7 +787,7 @@ class _Exchange(Sink):
             # Notifications carry no metadata, so only the header tells.
             if kind == jsonrpc.RESPONSE:
                 raise HttpError(400, "this protocol version has no client responses")
-            self._reply(202)
+            self._respond(202)
         else:
             self._legacy_message(message)
 
@@ -623,11 +851,11 @@ class _Exchange(Sink):
         self.connection = session.connection
         if is_object and jsonrpc.classify(message) != jsonrpc.REQUEST:
             session.connection.handle(message, self)
-            self._reply(202)
+            self._respond(202)
             return
         if isinstance(message, list) and not any(_is_request(item) for item in message):
             session.connection.handle(message, _Discard())
-            self._reply(202)
+            self._respond(202)
             return
         session.exchanges += 1
         self._watch_duration()
@@ -659,7 +887,7 @@ class _Exchange(Sink):
             session.stream.end()
         self.session = session
         session.stream = self
-        self._start_stream()
+        self.start_stream()
 
     # -- sending, from any thread ----------------------------------------
 
@@ -676,50 +904,19 @@ class _Exchange(Sink):
         if self.done:
             return False
         if kind == jsonrpc.RESPONSE:
-            self._final = (payload, error_code, early)
-            self._wake()
+            self.reply(self._status(error_code, early), payload)
             return True
-        if not self.can_stream:
-            return False
-        return self._outbox.put(payload, key=key, droppable=droppable)
+        return self.can_stream and self.write(payload, key=key, droppable=droppable)
 
     def abandon(self) -> None:
-        self._final = (None, None, False)
-        self._wake()
-
-    def _wake(self) -> None:
-        if not self._scheduled:
-            self._scheduled = True
-            self.reactor.call(self.flush)
+        # The client cancelled. It no longer reads this response, but HTTP still
+        # wants one.
+        self.finish()
 
     # -- writing the response --------------------------------------------
 
-    def flush(self) -> None:
-        """Move queued messages to the socket, as far as the client keeps up."""
-        self._scheduled = False
-        if self.done:
-            return
-        final = self._final
-        if final is None and self.client.channel.backlog > Channel.HIGH_WATER:
-            return  # called again when the backlog has shrunk
-        waiting = self._outbox.take()
-        if waiting:
-            if not self.streaming:
-                self._start_stream()
-            self._write_stream(b"".join(http1.sse_event(payload) for payload in waiting))
-        if final is None:
-            return
-        payload, error_code, early = final
-        if self.streaming:
-            if payload is not None:
-                self._write_stream(http1.sse_event(payload))
-            self.end()
-        elif payload is None:
-            # The client cancelled. It no longer reads this response, but HTTP
-            # still wants one.
-            self._reply(204)
-        else:
-            self._reply(self._status(error_code, early), JSON, payload)
+    def _frame(self, payload: bytes) -> bytes:
+        return http1.sse_event(payload)
 
     def _status(self, error_code: int | None, early: bool) -> int:
         if error_code is None:
@@ -738,114 +935,38 @@ class _Exchange(Sink):
 
     def _slow(self) -> None:
         if not self.done and not self.streaming:
-            self._start_stream()
-
-    def _start_stream(self) -> None:
-        self.streaming = True
-        if self._timer is not None:
-            self._timer.cancel()
-        headers = [
-            ("Content-Type", SSE),
-            ("Cache-Control", "no-cache, no-transform"),
-            ("X-Accel-Buffering", "no"),
-        ]
-        if self._chunked:
-            headers.append(("Transfer-Encoding", "chunked"))
-        headers.append(("Connection", "keep-alive" if self._keep_alive else "close"))
-        self.client.channel.write(http1.head(200, headers + self._extra_headers))
-        # Lets the client see that the stream is open before anything happens.
-        self._write_stream(http1.SSE_COMMENT)
-        self._schedule_keepalive()
-
-    @property
-    def _chunked(self) -> bool:
-        return self.request.version >= (1, 1)
-
-    @property
-    def _keep_alive(self) -> bool:
-        return self.request.keep_alive and self._chunked and not self.client.closing
-
-    def _write_stream(self, data: bytes) -> None:
-        self._last_write = time.monotonic()
-        self.client.channel.write(http1.chunk(data) if self._chunked else data)
-
-    def _schedule_keepalive(self) -> None:
-        interval = self.transport.keepalive_seconds
-        if interval > 0:
-            self._timer = self.reactor.later(interval, self._keepalive)
-
-    def _keepalive(self) -> None:
-        if self.done:
-            return
-        if time.monotonic() - self._last_write >= self.transport.keepalive_seconds * 0.5:
-            self._write_stream(http1.SSE_COMMENT)
-        self._schedule_keepalive()
-
-    def _reply(self, status: int, content_type: str | None = None, body: bytes = b"") -> None:
-        """Send a complete response that is not a stream."""
-        if self.done:
-            return
-        headers = []
-        if content_type is not None:
-            headers.append(("Content-Type", content_type))
-        if status != 204:
-            headers.append(("Content-Length", str(len(body))))
-        if status == 503:
-            headers.append(("Retry-After", "1"))
-        if status == 405:
-            headers.append(("Allow", "POST, GET, DELETE" if self.transport.legacy else "POST"))
-        headers.append(("Cache-Control", "no-store"))
-        keep_alive = self.request.keep_alive and not self.client.closing
-        headers.append(("Connection", "keep-alive" if keep_alive else "close"))
-        data = http1.head(status, headers + self._extra_headers)
-        if self.request.method != "HEAD":
-            data += body
-        self.client.channel.write(data)
-        self._finished(keep_alive)
+            self.start_stream()
 
     def _reply_rpc_error(self, request_id: str | int | None, exc: RpcError) -> None:
         payload = jsonrpc.encode(jsonrpc.error(request_id, exc))
         status = _FIXED_STATUS.get(exc.code) or _EARLY_STATUS.get(exc.code, 400)
-        self._reply(status, JSON, payload)
+        self._respond(status, JSON, payload)
 
-    def reply_error(self, exc: HttpError) -> None:
-        """Refuse the request. The body is a JSON-RPC error without an id."""
-        if self.streaming:
-            self.end()
-            return
+    def _describe(self, exc: HttpError) -> bytes:
+        """A JSON-RPC error without an id."""
         rpc = RpcError(jsonrpc.INVALID_REQUEST, exc.detail)
-        self._reply(exc.status, JSON, jsonrpc.encode(jsonrpc.error(None, rpc)))
+        return jsonrpc.encode(jsonrpc.error(None, rpc))
 
-    def end(self) -> None:
-        """Finish a stream."""
-        if self.done:
-            return
-        if self.streaming and self._chunked:
-            self.client.channel.write(http1.LAST_CHUNK)
-        self._finished(self.streaming and self._keep_alive)
+    # -- the end ---------------------------------------------------------
 
     def _finished(self, keep_alive: bool) -> None:
-        self._release()
-        if self.connection is not None and self.session is None:
-            self.connection.close("the request is finished")
-        self.client.exchange_done(keep_alive)
+        self._close_connection("the request is finished")
+        super()._finished(keep_alive)
 
     def disconnected(self) -> None:
-        """The client hung up before the response was complete."""
-        if self.done:
-            return
-        self._release()
+        # For a modern client this is how a request is cancelled. A legacy client
+        # would send notifications/cancelled, so there the request goes on,
+        # although nobody will see its result.
+        if not self.done:
+            super().disconnected()
+            self._close_connection("the client disconnected")
+
+    def _close_connection(self, reason: str) -> None:
         if self.connection is not None and self.session is None:
-            # For a modern client this is how a request is cancelled. A legacy
-            # client would send notifications/cancelled, so there the request
-            # goes on, although nobody will see its result.
-            self.connection.close("the client disconnected")
+            self.connection.close(reason)
 
     def _release(self) -> None:
-        self.done = True
-        self._outbox.close()
-        if self._timer is not None:
-            self._timer.cancel()
+        super()._release()
         session = self.session
         if session is not None:
             if session.stream is self:

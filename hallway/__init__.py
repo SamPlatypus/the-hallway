@@ -11,8 +11,10 @@ __version__ = "0.1.0"
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from .aio import AsyncClient as AsyncClient
     from .app import Hallway as Hallway
     from .client import Client as Client, ClientError as ClientError
+    from .connectors.base import Connector as Connector
     from .device.model import LocalModel as LocalModel
     from .device.paths import expand_path as expand_path
     from .errors import (
@@ -23,7 +25,11 @@ if TYPE_CHECKING:
         NotFound as NotFound,
         RpcError as RpcError,
         ToolError as ToolError,
+        TransportError as TransportError,
     )
+    from .events.event import Event as Event
+    from .events.handler import on as on
+    from .events.journal import EventLog as EventLog
     from .kit.content import (
         Audio as Audio,
         Embedded as Embedded,
@@ -60,15 +66,19 @@ if TYPE_CHECKING:
 
 _EXPORTS = {
     "Assistant": "hallway.prompts.prompt",
+    "AsyncClient": "hallway.aio",
     "Audio": "hallway.kit.content",
     "CannotAsk": "hallway.errors",
     "Client": "hallway.client",
     "ClientError": "hallway.client",
     "ConfigError": "hallway.errors",
+    "Connector": "hallway.connectors.base",
     "Context": "hallway.kit.context",
     "DefinitionError": "hallway.registry.definitions",
     "Embedded": "hallway.kit.content",
     "Entry": "hallway.registry.registry",
+    "Event": "hallway.events.event",
+    "EventLog": "hallway.events.journal",
     "Field": "hallway.kit.hints",
     "Folder": "hallway.registry.folder",
     "Hallway": "hallway.app",
@@ -99,9 +109,11 @@ _EXPORTS = {
     "Tool": "hallway.tools.tool",
     "ToolError": "hallway.errors",
     "Tools": "hallway.tools.feature",
+    "TransportError": "hallway.errors",
     "UnixTransport": "hallway.transport.unix",
     "User": "hallway.prompts.prompt",
     "expand_path": "hallway.device.paths",
+    "on": "hallway.events.handler",
     "prompt": "hallway.prompts.prompt",
     "resource": "hallway.resources.resource",
     "tool": "hallway.tools.tool",

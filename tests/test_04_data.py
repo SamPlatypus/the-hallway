@@ -146,6 +146,24 @@ class SharedDatabases(DataCase):
         self.assertIn("no such column: nme. There are: customers(id INTEGER", wrong)
         self.assertNotIn("orders(", wrong)
 
+    def test_a_file_is_not_a_table(self):
+        """Small models take the calendar for a database."""
+        found = self.call(self.start(), "query_database", sql="SELECT * FROM calendar.txt")
+        self.assertIn("no such table: calendar.txt. There are: customers(", found)
+        self.assertIn("A file such as calendar.txt is not in a database. Use another", found)
+
+    def test_room_for_results(self):
+        """A chat tells how much the model can still read."""
+        client = self.start()
+        sql = "SELECT hex(zeroblob(20)) AS x FROM customers, customers, customers, customers"
+        for room, rows in ((2000, 16), (600, 12)):
+            with self.subTest(room):
+                result = client.call_tool("query_database", {"sql": sql}, max_text=room)
+                text = result["content"][0]["text"]
+                self.assertLessEqual(len(text), room)
+                self.assertEqual(text.count("0" * 40), rows)
+                self.assertEqual("[Only the first 12 rows" in text, rows == 12)
+
     def test_rows_for_prompts(self):
         shared = Databases()
         shared.add(SharedDatabase(self.path))

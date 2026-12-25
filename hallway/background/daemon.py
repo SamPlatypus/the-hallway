@@ -18,7 +18,7 @@ from ..device import termux
 from ..errors import HallwayError, RpcError, ToolError
 from ..home import Home
 from ..protocol import jsonrpc
-from . import READY_VARIABLE, RESTART, STATUS, command
+from . import READY_VARIABLE, REFRESH, RESTART, STATUS, command
 from .lock import Lock, holder
 from .logfile import LogFile, is_standard_error
 
@@ -77,20 +77,16 @@ class _Daemon:
         server = app.server
         server.method(STATUS, self._status)
         server.method(RESTART, self._restart)
+        server.method(REFRESH, self._refresh)
         self._http = None
         from ..transport.unix import UnixTransport
 
         self._socket = server.add_transport(UnixTransport(home.socket))
         if settings["http"] is not False:
-            from ..transport.http import DEFAULT_PORT, HttpTransport
-
-            port = DEFAULT_PORT if settings["http"] is True else settings["http"]
+            port = None if settings["http"] is True else settings["http"]
             token = home.read_token() if settings["password"] else None
             # Apps on the phone can still use the socket if the port is taken.
-            self._http = server.add_transport(
-                HttpTransport(port=port, token=token, allow_anonymous=token is None),
-                required=False,
-            )
+            self._http = app.http(port, token=token, allow_anonymous=token is None, required=False)
         server.observe(self._happened)
 
     def run(self) -> int:
@@ -171,6 +167,15 @@ class _Daemon:
         self._start_again("on request")
         return {}
 
+    def _refresh(self, ctx: RequestContext, params: dict[str, Any]) -> dict[str, Any]:
+        """Ask a connector what it offers now."""
+        self._check(ctx, REFRESH)
+        try:
+            self.app.connectors.refresh(str(params.get("name")))
+        except HallwayError as exc:
+            raise RpcError(jsonrpc.INTERNAL_ERROR, str(exc)) from None
+        return {}
+
     def _status(self, ctx: RequestContext, params: dict[str, Any]) -> dict[str, Any]:
         """Also makes the server look at its settings."""
         self._check(ctx, STATUS)
@@ -184,7 +189,7 @@ class _Daemon:
             self._http.token = self._home.read_token()  # there may be a new one
         registry.refresh(force=True)
         known = registry.status()
-        problems = {**manifest.problems, **known["errors"]}
+        problems = {**manifest.problems, **app.connectors.problems(), **known["errors"]}
         for transport, problem in server.transport_problems.items():
             problems[transport.name] = problem
         return {
@@ -194,14 +199,17 @@ class _Daemon:
             "endpoints": [transport.endpoint() for transport in server.open_transports],
             "password": self._http is not None and self._http.token is not None,
             "offers": {
-                kind: known[kind] for kind in ("tools", "resources", "templates", "prompts")
+                kind: known[kind]
+                for kind in ("tools", "resources", "templates", "prompts", "handlers")
             },
-            "clients": len(server.connections) - 1,
+            # Without the one that is asking, and without the handlers at work.
+            "clients": sum(c.principal != "events" for c in set(server.connections)) - 1,
             "memory_kb": resident_kb(),
             "processes": [
                 {**each, "memory_kb": resident_kb(each["pid"])} for each in app.sandbox.status()
             ],
             "power": None if app.governor is None else app.governor.status(),
+            "connectors": app.connectors.status(),
             "problems": problems,
             "starting_again": manifest.outdated,
         }

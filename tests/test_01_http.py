@@ -1,6 +1,7 @@
 """Stage 1: the HTTP parser and the Streamable HTTP transport."""
 
 import base64
+import http.server
 import json
 import random
 import threading
@@ -9,7 +10,7 @@ import unittest
 
 from hallway import ConfigError, RpcError
 from hallway.client import Client, ClientError
-from hallway.client.http_link import encode_header_value, iter_sse
+from hallway.client.http_link import EventStream, encode_header_value
 from hallway.errors import TransportError
 from hallway.protocol import jsonrpc
 from hallway.transport import http1
@@ -202,7 +203,15 @@ class HeaderValues(unittest.TestCase):
 
     def test_event_streams(self):
         stream = b": comment\n\ndata: a\ndata:b\n\nevent: x\nid: 1\n\ndata: c\r\n\r\ndata: lost"
-        self.assertEqual(list(iter_sse(iter(stream.splitlines(True)))), [b"a\nb", b"c"])
+        events = EventStream()
+        self.assertEqual(list(events.read(iter(stream.splitlines(True)))), [b"a\nb", b"c"])
+        self.assertEqual((events.last_id, events.pause), ("1", 1.0))
+        # Servers begin with an event that has no data, but says where to go on.
+        stream = (
+            b"id: 7\nretry: 250\ndata: \n\nretry: soon\nid: a\0b\ndata: d\n\nid: 9\ndata: lost\n"
+        )
+        self.assertEqual(list(events.read(iter(stream.splitlines(True)))), [b"d"])
+        self.assertEqual((events.last_id, events.pause), ("7", 0.25))
 
 
 class HttpCase(ServerCase):
@@ -805,6 +814,202 @@ class LegacyHttp(HttpCase):
             self.srv.hub.list_changed("tools")
             wait_until(lambda: changes == ["notifications/tools/list_changed"])
         self.assertEqual(self.transport.sessions, {})
+
+
+class ResumedStreams(ServerCase):
+    """Servers of 2025 may close a stream at any time, and the client has to come back."""
+
+    def serve(self, *streams, standing=(405, "")):
+        """A server whose tool answers with these streams, one after the other."""
+        case = self
+        case.asked = []  # when, and with which Last-Event-ID
+        answers = iter(streams)
+        hello = {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "sleepy", "version": "1"},
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, text, media_type="text/event-stream"):
+                self.send_response(status)
+                self.send_header("Content-Type", media_type)
+                self.send_header("Mcp-Session-Id", "s1")
+                self.end_headers()
+                self.wfile.write(text.encode())
+
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                case.request_id = message.get("id")
+                method = message.get("method")
+                if method == "initialize":
+                    reply = {"jsonrpc": "2.0", "id": message["id"], "result": hello}
+                    self.answer(200, json.dumps(reply), "application/json")
+                elif method == "tools/call":
+                    case.asked.append((time.monotonic(), None))
+                    self.answer(200, next(answers).replace("ID", str(case.request_id)))
+                else:
+                    self.answer(400 if "id" in message else 202, "", "text/plain")
+
+            def do_GET(self):
+                last_id = self.headers.get("Last-Event-ID")
+                if last_id is None or last_id.startswith("standing"):
+                    case.standing.append(last_id)
+                    if len(case.standing) > 3:
+                        self.answer(404, "")
+                    else:
+                        self.answer(*standing)
+                    return
+                case.asked.append((time.monotonic(), last_id))
+                text = next(answers, None)
+                if text is None:
+                    self.answer(400, "")
+                else:
+                    self.answer(200, text.replace("ID", str(case.request_id)))
+
+            def do_DELETE(self):
+                self.answer(200, "")
+
+        case.standing = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/mcp"
+
+    ANSWER = (
+        'id: 9\ndata: {"jsonrpc": "2.0", "id": ID, "result": {"content": [], "isError": false}}\n\n'
+    )
+
+    def test_going_on(self):
+        url = self.serve(
+            "id: 1\nretry: 60\ndata: \n\n",
+            'id: 2\ndata: {"jsonrpc": "2.0", "method": "notifications/progress", "params": '
+            '{"progressToken": ID, "progress": 1}}\n\nid: 3\nretry: 90\ndata:\n\n',
+            self.ANSWER,
+        )
+        progress = []
+        with Client.http(url, timeout=5) as client:
+            result = client.call_tool("x", on_progress=lambda *step: progress.append(step))
+        self.assertEqual(result["content"], [])
+        self.assertEqual(progress, [(1, None, None)])
+        self.assertEqual([last_id for _, last_id in self.asked], [None, "1", "3"])
+        first, second, third = (when for when, _ in self.asked)
+        self.assertGreaterEqual(second - first, 0.06)  # it has to wait as long as it is told
+        self.assertGreaterEqual(third - second, 0.09)
+
+    def test_without_a_place_to_go_on(self):
+        """Then the server cannot know what was lost."""
+        with (
+            Client.http(self.serve('data: {"jsonrpc": "2.0"}\n\n'), timeout=5) as client,
+            self.assertRaisesRegex(ClientError, "the stream ended without an answer"),
+        ):
+            client.call_tool("x")
+        self.assertEqual(len(self.asked), 1)
+
+    def test_giving_up(self):
+        with Client.http(self.serve("id: 1\nretry: 10\ndata:\n\n"), timeout=5) as client:
+            with self.assertRaisesRegex(ClientError, "the stream ended without an answer"):
+                client.call_tool("x")
+            self.assertEqual([last_id for _, last_id in self.asked], [None, "1"])
+
+    def test_no_longer_than_somebody_waits(self):
+        polls = ["id: 1\nretry: 30\ndata:\n\n"] * 100
+        with Client.http(self.serve(*polls), timeout=0.3) as client:
+            with self.assertRaisesRegex(ClientError, "not answered within 0.3 s"):
+                client.call_tool("x")
+            time.sleep(0.1)
+            count = len(self.asked)
+            time.sleep(0.1)
+            self.assertEqual(len(self.asked), count)
+
+    def test_standing_stream(self):
+        """The one for changes goes on as well, and the client says when it is over."""
+        change = '{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}'
+        events = f"id: standing\nretry: 20\ndata: {change}\n\n"
+        changes, problems = [], []
+        client = Client.http(
+            self.serve(standing=(200, events)),
+            timeout=5,
+            on_change=lambda method, params: changes.append(method),
+            on_lost=problems.append,
+        )
+        with client:
+            wait_until(lambda: problems, what="the end of the stream")
+        self.assertEqual(self.standing, [None, "standing", "standing", "standing"])
+        self.assertEqual(changes, ["notifications/tools/list_changed"] * 3)
+        self.assertEqual(problems, ["the server does not report changes any more"])
+
+
+MOVES = {
+    "/mcp/": (307, "/mcp"),
+    "/old": (308, "/mcp/"),
+    "/away": (307, "http://127.0.0.1:1/mcp"),
+    "/a": (307, "/b"),
+    "/b": (307, "/a"),
+    "/get": (302, "/mcp"),
+    "/nowhere": (307, None),
+}
+
+
+class Redirects(ServerCase):
+    """Many servers send a client from /mcp/ to /mcp, or the other way round."""
+
+    def setUp(self):
+        super().setUp()
+        self.seen = seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.path, message["method"], self.headers["Authorization"]))
+                status, location = MOVES.get(self.path, (200, None))
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if status == 200:
+                    result = {"resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "x"}
+                    if message["method"] == "server/discover":
+                        result = {"supportedVersions": ["2026-07-28"], "capabilities": {}, **result}
+                    reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+                    self.wfile.write(json.dumps(reply).encode())
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+
+    def test_on_the_same_server(self):
+        for path in ("/mcp/", "/old"):
+            self.seen.clear()
+            with Client.http(f"{self.url}{path}", token=TOKEN, timeout=5) as client:
+                client.list_tools()
+            asked = [each for each in self.seen if each[1] == "tools/list"]
+            self.assertEqual(asked, [("/mcp", "tools/list", f"Bearer {TOKEN}")])
+
+    def test_not_to_another_one(self):
+        """Our password does not belong there."""
+        for path, problem in (
+            ("/away", "it has moved to http://127.0.0.1:1/mcp"),
+            ("/get", "it has moved to /mcp"),
+            ("/a", "it has moved to /"),
+            ("/nowhere", "it has moved to None"),
+        ):
+            self.seen.clear()
+            with self.subTest(path), self.assertRaisesRegex(ClientError, problem):
+                Client.http(f"{self.url}{path}", token=TOKEN, timeout=5).connect()
+            self.assertLess(len(self.seen), 20)
 
 
 class HttpClientErrors(HttpCase):

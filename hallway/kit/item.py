@@ -20,6 +20,8 @@ class Item:
     """Something a plugin or an application offers."""
 
     kind = ""
+    #: The attribute with the function that does the work.
+    work = "run"
 
     @property
     def key(self) -> str:
@@ -57,6 +59,26 @@ class Item:
         """
         raise NotImplementedError
 
+    def bound(self, method: Any) -> Item:
+        """The same for one object, if the function was decorated inside a class."""
+        owner = method.__self__
+        copy: Any = object.__new__(type(self))
+        copy.__dict__.update(self.__dict__, _analysis=None)
+        setattr(copy, self.work, method)
+        # What to suggest may come from a method as well.
+        if callable(getattr(self, "index", None)):
+            copy.index = _bind(copy.index, owner)
+        if getattr(self, "choices", None):
+            copy.choices = {name: _bind(value, owner) for name, value in copy.choices.items()}
+        bound: Item = copy
+        return bound
+
+
+def _bind(function: Any, owner: Any) -> Any:
+    code = getattr(function, "__code__", None)
+    takes_owner = code is not None and code.co_varnames[: code.co_argcount][:1] == ("self",)
+    return function.__get__(owner) if takes_owner else function
+
 
 def mark(function: Any, item: Item) -> None:
     """Attach an item to a function, which stays an ordinary function."""
@@ -65,12 +87,15 @@ def mark(function: Any, item: Item) -> None:
 
 
 def items_of(thing: Any) -> list[Item]:
-    """The items that something stands for: an item, a class or a function."""
+    """The items that something stands for: an item, a class, a function or a method."""
     if isinstance(thing, Item):
         return [thing]
     if isinstance(thing, type) and issubclass(thing, Item):
         return [thing()]
-    return list(getattr(thing, MARK, ()))
+    items = list(getattr(thing, MARK, ()))
+    if items and getattr(thing, "__self__", None) is not None:
+        return [item.bound(thing) for item in items]
+    return items
 
 
 def describe(item: Item) -> dict[str, Any]:
@@ -107,7 +132,11 @@ def collect(module: ModuleType) -> list[Item]:
 
 
 def finish(value: Any) -> Any:
-    """What a function returned. Waits for it if the function was ``async``."""
+    """What a function returned. Waits for it if the function was ``async``.
+
+    This is for a function on its own. Those of a server share a loop, so whoever
+    has a context uses the ``finish`` of that.
+    """
     if not hasattr(value, "__await__"):
         return value
     import asyncio
