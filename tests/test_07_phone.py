@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import calendar
+import datetime
 import json
 import os
 import shutil
@@ -18,7 +20,7 @@ from hallway.chat.form import Call
 from hallway.connectors import phone
 from hallway.device import apps, owner, question, termux
 from hallway.errors import RequestCancelled
-from hallway.kit.when import length_of, time_of_day
+from hallway.kit.when import day_of, length_of, moment_of, time_of_day
 from hallway.server.cancel import CancelToken
 
 from .support import pretend_programs, wait_until
@@ -543,43 +545,71 @@ class Phone(PhoneCase):
                 f"--es {extra}.MESSAGE Pizza"
             ],
         )
-        for wrong in ("in 0 seconds", "25 hours", "2 days"):
-            self.assertIn("to 24 hours", self.complaint(client, "phone_remind", when=wrong))
+        self.assertIn("a second", self.complaint(client, "phone_remind", when="in 0 seconds"))
         answer = self.text(client, "phone_remind", when="at 7:30 pm")
         self.assertRegex(answer, r"^The alarm rings (today|tomorrow) at 19:30\.$")
         self.assertIn(f"--ei {extra}.HOUR 19 --ei {extra}.MINUTES 30", self.calls()[0])
-        for wrong in ("at 25:00", "90", "now()", "soon", "in 3 months", "tonight at 8"):
-            text = "Write it like: in 20 minutes, or: at 07:30."
+        for wrong in ("at 25:00", "90", "now()", "soon", "in 3 months", "tonight at 8", "today"):
+            text = "Write it like: in 20 minutes, or: at 07:30, or: on January 12 at 10:30."
             self.assertIn(text, self.complaint(client, "phone_remind", when=wrong))
 
-    def test_the_day_of_an_alarm(self):
-        def moment(text, now):
-            now = time.mktime(time.strptime(f"2026-12-{now}", "%Y-%m-%d %H:%M"))
-            with mock.patch.object(phone.time, "localtime", lambda at=now: local(at)):
-                return phone._moment(text)
+    def test_reminders_for_another_day(self):
+        """The alarm clock knows only the next 24 hours, so they go to the calendar."""
+        client = self.ask(self.plugged())
+        entry = f"am start {apps._CHECK} --user 0 -a android.intent.action.INSERT "
+        entry += "-d content://com.android.calendar/events -t vnd.android.cursor.dir/event"
+        then = datetime.datetime.now() + datetime.timedelta(3)
+        day = f"{then:%A, %B} {then.day}, {then.year}"
+        text = self.text(client, "phone_remind", when=f"on {then:%A} at 10:30", label="Dentist")
+        self.assertEqual(
+            text,
+            f"The calendar shows a new entry for {day} at 10:30: Dentist. Tell the user to save it.",
+        )
+        begin = round(then.replace(hour=10, minute=30, second=0, microsecond=0).timestamp() * 1000)
+        self.assertEqual(self.calls(), [f"{entry} --el beginTime {begin} --es title Dentist"])
+        text = self.text(client, "phone_remind", when="in 3 days")
+        self.assertIn(f"entry for {day}. Tell", text)
+        midnight = calendar.timegm((then.year, then.month, then.day, 0, 0, 0)) * 1000
+        self.assertEqual(self.calls(), [f"{entry} --el beginTime {midnight} --ez allDay true"])
+        then = datetime.datetime.now() + datetime.timedelta(hours=25)
+        self.assertIn(
+            f"{then.day}, {then.year} at ", self.text(client, "phone_remind", when="25 h")
+        )
 
-        local = time.localtime
+    def test_the_day_of_a_reminder(self):
+        def begin(text, now):
+            now = datetime.datetime.strptime(f"2026-12-{now}", "%Y-%m-%d %H:%M")
+            found, has_time = phone._begin_of(text, now)
+            return f"{found:%m-%d %H:%M}" if has_time else f"{found:%m-%d}"
+
         for text, now, expected in (
-            ("at 06:45", "25 08:00", ("tomorrow", 6, 45)),
-            ("06:45", "25 06:00", ("today", 6, 45)),
-            ("tomorrow at 06:45", "25 08:00", ("tomorrow", 6, 45)),
-            ("At 6:45 AM tomorrow", "25 08:00", ("tomorrow", 6, 45)),
-            ("tomorrow at 06:45", "25 02:00", ("today", 6, 45)),  # before going to bed
-            ("today, 17:00", "25 08:00", ("today", 17, 0)),
-            ("noon", "25 08:00", ("today", 12, 0)),
-            ("2026-12-25 17:00", "25 08:00", ("today", 17, 0)),
-            ("2027-01-01T07:00", "31 23:00", ("tomorrow", 7, 0)),
+            ("at 06:45", "25 08:00", "12-26 06:45"),
+            ("06:45", "25 06:00", "12-25 06:45"),
+            ("tomorrow at 06:45", "25 08:00", "12-26 06:45"),
+            ("At 6:45 AM tomorrow", "25 08:00", "12-26 06:45"),
+            ("tomorrow at 06:45", "25 02:00", "12-25 06:45"),  # before going to bed
+            ("tomorrow at 01:00", "25 02:00", "12-26 01:00"),
+            ("2026-12-26 at 06:45", "25 02:00", "12-26 06:45"),
+            ("today, 17:00", "25 08:00", "12-25 17:00"),
+            ("noon", "25 08:00", "12-25 12:00"),
+            ("2026-12-25 17:00", "25 08:00", "12-25 17:00"),
+            ("2027-01-01T07:00", "31 23:00", "01-01 07:00"),
+            ("tomorrow at 10:00", "25 08:00", "12-26 10:00"),
+            ("tomorrow", "25 08:00", "12-26"),
+            ("in 36 hours", "25 08:00", "12-26 20:00"),
+            ("in 2 days", "25 08:00", "12-27"),
+            ("in 2 days at noon", "25 08:00", "12-27 12:00"),
         ):
             with self.subTest(text, now=now):
-                self.assertEqual(moment(text, now), expected)
+                self.assertEqual(begin(text, now), expected)
         for text, now, problem in (
             ("today at 06:45", "25 08:00", "It is 08:00 already"),
-            ("tomorrow at 10:00", "25 08:00", "within the next 24 hours"),
-            ("2026-12-27 10:00", "25 08:00", "within the next 24 hours"),
             ("2026-12-25 07:00", "25 08:00", "It is 08:00 already"),
+            ("2026-12-24 07:00", "25 08:00", "2026-12-24 is over. Today is 2026-12-25."),
+            ("today", "25 08:00", "not clear"),
         ):
             with self.subTest(text, now=now), self.assertRaisesRegex(ToolError, problem):
-                moment(text, now)
+                begin(text, now)
 
     def test_opening(self):
         client = self.ask(self.plugged())
@@ -736,13 +766,14 @@ class Times(unittest.TestCase):
             ("2 heures et 10 minutes", 7800),
             ("45 Sekunden", 45),
             ("1 day", 86400),
+            ("in 2 weeks", 1209600),
             ("00:09:30", 570),
             ("0 seconds", 0),
         ):
             with self.subTest(text):
                 self.assertEqual(length_of(text), expected)
         for text in (
-            *("", "in", "90", "07:30", "7 pm", "soon", "in 3 months", "2 weeks", "5 minutes ago"),
+            *("", "in", "90", "07:30", "7 pm", "soon", "in 3 months", "5 minutes ago"),
             *("-5 minutes", "20 minutes or so", "5 minutes 3", "at 5 minutes", "now()", "minutes"),
         ):
             with self.subTest(text):
@@ -767,6 +798,59 @@ class Times(unittest.TestCase):
         for text in ("24:00", "13 pm", "0 am", "7:60", "soon", "", "now()", "7 30", "7h30"):
             with self.subTest(text):
                 self.assertIsNone(time_of_day(text))
+
+    def test_days(self):
+        friday = datetime.date(2026, 12, 25)
+        for text, expected in (
+            ("today", "2026-12-25"),
+            ("Tomorrow", "2026-12-26"),
+            ("the day after tomorrow", "2026-12-27"),
+            ("in 3 days", "2026-12-28"),
+            ("in a week", "2027-01-01"),
+            ("on Tuesday", "2026-12-29"),
+            ("next Fri.", "2026-12-25"),
+            ("2027-01-12", "2027-01-12"),
+            ("January 12", "2027-01-12"),
+            ("Tuesday, January 12th", "2027-01-12"),
+            ("on the 12th of January 2028", "2028-01-12"),
+            ("Dec 24", "2027-12-24"),
+            ("sept. 3", "2027-09-03"),
+            ("February 29", "2028-02-29"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(str(day_of(text, friday)), expected)
+        for text in (
+            *("", "soon", "january", "ja 12", "12.01.", "1/12", "2027-13-01", "february 30"),
+            *("in 5 minutes", "in 36 hours", "yesterday", "january 12 or 13", "12 12 2027"),
+        ):
+            with self.subTest(text):
+                self.assertIsNone(day_of(text, friday))
+
+    def test_days_and_times(self):
+        now = datetime.datetime(2026, 12, 25, 8, 0)  # a Friday
+        for text, day, at in (
+            ("on Tuesday, January 12 at 10:30", "2027-01-12", (10, 30)),
+            ("January 12th, 10:30 AM", "2027-01-12", (10, 30)),
+            ("10:30 a.m. on the 12th of January", "2027-01-12", (10, 30)),
+            ("Jan. 12 at 8", "2027-01-12", (8, 0)),
+            ("2027-01-12T10:30", "2027-01-12", (10, 30)),
+            ("Friday at 7 pm", "2026-12-25", (19, 0)),
+            ("Friday at 7 am", "2027-01-01", (7, 0)),
+            ("on Friday", "2027-01-01", None),
+            ("tomorrow", "2026-12-26", None),
+            ("at 19:30", "None", (19, 30)),
+            ("at 8", "None", (8, 0)),
+            ("Sunday at midnight", "2026-12-27", (0, 0)),
+        ):
+            with self.subTest(text):
+                found = moment_of(text, now)
+                self.assertEqual((str(found[0]), found[1]), (day, at))
+        for text in (
+            *("", "at", "soon", "90", "25:00", "Tuesday at 25:00", "Tuesday 10", "10:30 11:30"),
+            *("12.01. 10:30", "12.01.2027 10:30", "1/12 at 8", "tonight at 8"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(moment_of(text, now), (None, None))
 
 
 class PhoneEvents(PhoneCase):

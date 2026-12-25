@@ -50,11 +50,13 @@ Ask anything. The model uses the tools when it needs them.
   Ctrl+C           stops an answer"""
 #: Reading takes a moment. Only if it takes longer, the user wants to know.
 _PATIENCE = 0.7
+#: How long another program may take before it writes something. Those of Termux:API
+#: need a second or two.
+_PIPE_SECONDS = 3.0
 
 
 def chat(options: argparse.Namespace) -> int:
-    piped = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
-    question = " ".join(options.question)
+    question, piped = _question(options.question, options.voice)
     dialog = _Dialog()
     home = Home(options.home)
     home.create()
@@ -83,6 +85,37 @@ def chat(options: argparse.Namespace) -> int:
             raise HallwayError("there is no question; use: hallway chat QUESTION")
         talk.loop()
         return 0
+
+
+def _question(words: list[str], voice: bool) -> tuple[str, str]:
+    """What the user asks, and what another program writes: ``cat x | hallway chat Why?``
+
+    Termux starts a script from a button on the home screen with an input that stays
+    open, although nobody ever writes anything. So this does not wait long, unless there
+    is no question, or a ``-`` at its end.
+    """
+    must_wait = words[-1:] == ["-"]
+    question = " ".join(words[:-1] if must_wait else words)
+    if sys.stdin is None or sys.stdin.isatty() or (voice and not must_wait):
+        return question, ""
+    if question and not must_wait and not _has_input(_PIPE_SECONDS):
+        print(
+            f"There was no input for {_PIPE_SECONDS:.0f} seconds, so this goes on without it. "
+            "To wait longer, write a - after the question.",
+            file=sys.stderr,
+        )
+        return question, ""
+    return question, sys.stdin.read()
+
+
+def _has_input(seconds: float) -> bool:
+    """Whether there is something to read, or nobody who could still write."""
+    import select
+
+    try:
+        return bool(select.select([sys.stdin], [], [], seconds)[0])
+    except (OSError, ValueError):
+        return True  # it is not a file, so it has no reason to wait
 
 
 def _model(options: argparse.Namespace, home: Home) -> LocalModel:

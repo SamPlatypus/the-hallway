@@ -17,6 +17,7 @@ import re
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from typing import Any
 
     Schema = dict[str, Any]
@@ -205,40 +206,41 @@ class Rules:
 
     # -- text -------------------------------------------------------------
 
-    def text(self, marker: str, then: str | None, *, never: str = "") -> str:
-        """An expression for any text up to ``marker``, or without it.
+    def text(self, markers: Mapping[str, str | None], *, never: str = "") -> str:
+        """An expression for any text up to one of the ``markers``, or without them.
 
-        After the marker comes ``then``. If that is ``None``, the marker cannot be
-        written at all. The text begins neither with white space nor with one of
-        the characters in ``never``, and it is not empty unless it begins with
-        the marker: small models like to say nothing after they have used a tool.
+        After a marker comes the expression that belongs to it. If that is
+        ``None``, the marker cannot be written at all. The text begins neither
+        with white space nor with one of the characters in ``never``, and it is
+        not empty unless it begins with a marker: small models like to say
+        nothing after they have used a tool.
 
-        There is one rule per character of the marker that has been written so
-        far. This way there is never more than one possibility to keep track of,
-        which would cost time with every word.
+        There is one rule for each beginning of a marker that may have been
+        written so far. This way there is never more than one possibility to
+        keep track of, which would cost time with every word.
         """
-        names = [self.add(f"text-{index}", "") for index in range(len(marker))]
-        for index, name in enumerate(names):
-            self._rules[name] = "| " + self._step(marker, index, names, then, "")
-        return f"({self._step(marker, 0, names, then, _BLANK + never)})"
+        begun = dict.fromkeys(marker[:size] for marker in markers for size in range(len(marker)))
+        names = {written: self.add(f"text-{index}", "") for index, written in enumerate(begun)}
+        for written, name in names.items():
+            self._rules[name] = "| " + self._step(markers, written, names, "")
+        return f"({self._step(markers, '', names, _BLANK + never)})"
 
-    def _step(self, marker: str, done: int, names: list[str], then: str | None, never: str) -> str:
-        """What can follow after ``done`` characters of the marker."""
-        written = marker[:done]
+    def _step(
+        self, markers: Mapping[str, str | None], written: str, names: dict[str, str], never: str
+    ) -> str:
+        """What can follow after this beginning of a marker."""
         ways = []
         special = never
-        for sign in dict.fromkeys(marker):
+        for sign in dict.fromkeys("".join(markers)):
             after = written + sign
-            # The longest beginning of the marker with which the text now ends.
-            count = next(
-                size for size in range(len(after), -1, -1) if after.endswith(marker[:size])
-            )
-            if count == 0:
+            # The longest beginning of a marker with which the text now ends.
+            while after not in names and after not in markers:
+                after = after[1:]
+            if not after:
                 continue
             special += sign
-            if count < len(marker):
-                ways.append(f"{literal(sign)} {names[count]}")
-            elif then is not None:
+            then = names.get(after) or markers[after]
+            if then is not None:
                 ways.append(f"{literal(sign)} {then}")
         others = "".join(_escape(sign, "]^-[") for sign in special)
-        return " | ".join([f"[^{others}] {names[0]}", *ways])
+        return " | ".join([f"[^{others}] {names['']}", *ways])

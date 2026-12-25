@@ -225,7 +225,12 @@ def _parser() -> argparse.ArgumentParser:
     chat = command(
         "chat", "chat:chat", "Talk with the language model, which uses the tools.", shares=True
     )
-    several(chat, "question", help="answer only this (default: a conversation)")
+    several(
+        chat,
+        "question",
+        help="answer only this (default: a conversation). With a - at the end, it waits for "
+        "what another program writes",
+    )
     chat.add_argument(
         "--model",
         metavar="URL",

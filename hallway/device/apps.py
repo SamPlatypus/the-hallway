@@ -6,6 +6,7 @@ with some details. Every clock app knows the ones for timers and alarms.
 
 from __future__ import annotations
 
+import datetime
 import os
 
 from ..errors import ToolError
@@ -20,6 +21,12 @@ if TYPE_CHECKING:
 VIEW = "android.intent.action.VIEW"
 SET_TIMER = "android.intent.action.SET_TIMER"
 SET_ALARM = "android.intent.action.SET_ALARM"
+INSERT = "android.intent.action.INSERT"
+#: The entries of the calendar, and what one of them is.
+_ENTRIES = "content://com.android.calendar/events"
+_ENTRY = "vnd.android.cursor.dir/event"
+#: Larger numbers need another option of ``am``.
+_MAX_INT = 2**31 - 1
 _ALARM = "android.intent.extra.alarm"
 #: Starting ``am`` takes a second or two, because it needs a Java machine.
 SECONDS = 20.0
@@ -31,18 +38,24 @@ def start(
     action: str,
     *,
     data: str = "",
+    kind: str = "",
     extras: Mapping[str, str | int | bool] | None = None,
     cancel: CancelToken | None = None,
 ) -> None:
-    """Have another app do something. Raises :class:`ToolError` if there is none."""
+    """Have another app do something. Raises :class:`ToolError` if there is none.
+
+    ``data`` is the address of what it is about, and ``kind`` its MIME type.
+    """
     command = ["--user", os.environ.get("TERMUX__USER_ID") or "0", "-a", action]
     if data:
         command += ["-d", data]
+    if kind:
+        command += ["-t", kind]
     for name, value in (extras or {}).items():
         if isinstance(value, bool):
             command += ["--ez", name, "true" if value else "false"]
         elif isinstance(value, int):
-            command += ["--ei", name, str(value)]
+            command += ["--ei" if value <= _MAX_INT else "--el", name, str(value)]
         else:
             command += ["--es", name, value]
     if termux.program("am") is None:
@@ -105,3 +118,17 @@ def set_alarm(hour: int, minute: int, label: str = "", cancel: CancelToken | Non
     if label:
         extras[f"{_ALARM}.MESSAGE"] = label
     start(SET_ALARM, extras=extras, cancel=cancel)
+
+
+def new_entry(
+    title: str, begin: datetime.datetime, *, all_day: bool, cancel: CancelToken | None = None
+) -> None:
+    """Show a new entry for the calendar. It is only there once the user has saved it."""
+    if all_day:  # such a day has no time zone, and the calendar expects this one
+        begin = datetime.datetime.combine(begin, datetime.time(), datetime.timezone.utc)
+    extras: dict[str, str | int | bool] = {"beginTime": round(begin.timestamp() * 1000)}
+    if all_day:
+        extras["allDay"] = True
+    if title:
+        extras["title"] = title
+    start(INSERT, data=_ENTRIES, kind=_ENTRY, extras=extras, cancel=cancel)

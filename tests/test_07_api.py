@@ -1,5 +1,6 @@
 """Stage 7: what other apps can do without MCP."""
 
+import contextlib
 import http.client
 import json
 import os
@@ -350,6 +351,28 @@ class Completions(ApiCase):
         self.assertEqual(progress, [{"total": 9, "processed": 3}])
         self.assertEqual(events[-2]["choices"][0]["finish_reason"], "stop")
         self.assertEqual((events[-1]["choices"], "usage" in events[-1]), ([], True))
+
+    def test_photos(self):
+        """They are larger than any message of MCP may be."""
+        fake = self.model("A cat", images=True)
+        self.app_with(fake)
+        url = "data:image/jpeg;base64," + "A" * 6_000_000
+        content = [
+            {"type": "text", "text": "Who?"},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]
+        body = {"messages": [{"role": "user", "content": content}]}
+        found = self.request("POST", "/v1/chat/completions", body)
+        self.assertEqual(found.json["choices"][0]["message"]["content"], "A cat")
+        self.assertIn(url, json.dumps(fake.requests[-1][2]["messages"][-1]))
+        for path, headers in (
+            ("/v1/chat/completions", {"Authorization": "Bearer wrong-password"}),
+            ("/api/tools/x", {}),
+            ("/v1x/chat", {}),
+        ):
+            # The server hangs up before everything has arrived.
+            with self.subTest(path), contextlib.suppress(ConnectionError):
+                self.assertEqual(self.request("POST", path, body, headers).status, 413)
 
     def test_uses_tools(self):
         """The app sees the answer, and what was done as a thought."""

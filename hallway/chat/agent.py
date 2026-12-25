@@ -8,6 +8,7 @@ what makes it work with a small model on a phone:
 * A call that it repeats is not carried out again, unless something has changed
   since. It has to answer instead. Its answers also have a limit, because a small
   model sometimes does not find an end.
+* It looks at every picture only once, since that takes longer than anything else.
 * Old questions are forgotten when its memory is full, several at once, since it
   has to read everything again each time the beginning changes.
 * Nothing at the beginning changes otherwise. What it has read, it need not read
@@ -54,6 +55,10 @@ calculation: use the tool that fits. Never guess such things.
 - If you do not know in which file something is, look for it with a tool. Do not ask the user \
 for a path.
 - After the result has arrived, answer the question with it in one or two sentences."""
+
+#: Stands behind the pictures of a question. Otherwise a small model looks for them
+#: among the files, and opens the same one again, or a similar one.
+_SEEN = "You see {} already, so do not open {} with read_file."
 
 MAX_ROUNDS = 8
 #: How long an answer may be. A phone needs minutes to write that much.
@@ -171,6 +176,8 @@ class Agent:
         self._kept = kept
         #: What is the same in every conversation, and for which tools that is so.
         self._known: tuple[Any, str] = (None, "")
+        #: The part of the conversation that the model has in its memory.
+        self._recent: Sequence[Message] = ()
         self._bytes_per_token = _BYTES_PER_TOKEN
 
     # -- what the model hears first ---------------------------------------
@@ -218,6 +225,9 @@ class Agent:
             files = self._files()
             if files:
                 parts.append(f"The user has these files: {files}")
+            if files and self.facts().get("images"):
+                # Told to use it, a small model looked at a picture whatever the question was.
+                parts.append("read_file also shows you pictures.")
         return "\n".join(parts)
 
     def _files(self) -> str:
@@ -427,7 +437,10 @@ class Agent:
                 texts.append(block["text"])
             elif block["type"] == "image" and self.facts().get("images"):
                 url = f"data:{block['mimeType']};base64,{block['data']}"
-                images.append({"type": "image_url", "image_url": {"url": url}})
+                if any(url == seen for message in self._recent for seen in _pictures(message)):
+                    texts.append("This is the picture that you see above.")
+                else:
+                    images.append({"type": "image_url", "image_url": {"url": url}})
             elif block["type"] == "resource_link":
                 texts.append(f"{block['name']}: {block['uri']}")
             elif "text" in (block.get("resource") or {}):
@@ -435,7 +448,8 @@ class Agent:
             else:
                 texts.append(f"[Something of the type {block['type']}, which you cannot see]")
         # A server of another kind does not know about the limit.
-        text = shorten(clean("\n".join(texts)), self.result_room()) or "[no text]"
+        text = shorten(clean("\n".join(texts)), self.result_room())
+        text = text or ("[a picture]" if images else "[no text]")
         return [{"type": "text", "text": text}, *images] if images else text
 
     # -- making it fit ----------------------------------------------------
@@ -462,7 +476,10 @@ class Agent:
         if self._kept is not None and beginning:
             self._kept.recall(beginning)
 
-        def write(chosen: Sequence[Message], situation: str) -> dict[str, Any]:
+        reads = any(tool["name"] == "read_file" for tool in tools)
+
+        def write(chosen: Iterable[Message], situation: str) -> dict[str, Any]:
+            chosen = [_point_out(message) for message in chosen] if reads else chosen
             return self._form.request(
                 opening, tools, chosen, situation=situation, rules=_RULES, may_call=may_call
             )
@@ -473,6 +490,7 @@ class Agent:
             tokens = self._room() * (1 - _ANSWER_SHARE)
             tokens = max(tokens, self._room() - _FREE_TOKENS)
             recent = _recent(messages, int(tokens * self._bytes_per_token) - size)
+            self._recent = recent
             request = write(recent, self._situation(tools, recent))
             try:
                 request = {**self.options, **request, **options}
@@ -508,6 +526,27 @@ def _spoken(reading: Reading, calls: list[Call], number: int) -> Message:
             call.id = call.id or f"call_{number}_{index}"
         message["tool_calls"] = [call.to_dict() for call in calls]
     return message
+
+
+def _point_out(message: Message) -> Message:
+    """Tell the model that it sees the pictures in a question already."""
+    content = message.get("content")
+    if message["role"] != "user" or not isinstance(content, list):
+        return message
+    places = [i for i, piece in enumerate(content, 1) if piece.get("type") == "image_url"]
+    if not places:
+        return message
+    which, them = ("this picture", "it") if len(places) == 1 else ("these pictures", "them")
+    note = {"type": "text", "text": _SEEN.format(which, them)}
+    return {**message, "content": [*content[: places[-1]], note, *content[places[-1] :]]}
+
+
+def _pictures(message: Message) -> Iterator[Any]:
+    """The addresses of the pictures in a message, which may come from an app."""
+    content = message.get("content")
+    for piece in content if isinstance(content, list) else ():
+        given = piece.get("image_url")
+        yield given.get("url") if isinstance(given, dict) else given
 
 
 def _size(value: Any) -> int:

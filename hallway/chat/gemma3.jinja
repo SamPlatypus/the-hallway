@@ -67,6 +67,28 @@
         {%- endfor -%}
     {%- endif -%}
 {%- endmacro -%}
+{#- Pictures come first, and then that the model sees them already. Otherwise it often looks
+    for them among the files, or forgets how a call has to begin. llama-server has put marks
+    such as <__media_1a2b__> into the text, one for each picture. -#}
+{%- macro question_of(message) -%}
+    {%- set text = text_of(message) -%}
+    {%- set mark = '<__media_' if '<__media_' in text else '<start_of_image' -%}
+    {%- set parts = text.split(mark) -%}
+    {%- if tools and parts | length > 1 -%}
+        {%- set found = namespace(pictures='', words=parts[0]) -%}
+        {%- for part in parts[1:] -%}
+            {%- set name = part.split('>')[0] + '>' -%}
+            {%- set found.pictures = found.pictures + mark + name -%}
+            {%- set found.words = found.words + '\n' + part[name | length:] -%}
+        {%- endfor -%}
+        {%- set several = parts | length > 2 -%}
+        {{ found.pictures + 'You see ' + ('these pictures' if several else 'this picture') }}
+        {{- ' already, so do not open ' + ('them' if several else 'it') + ' with read_file.\n' }}
+        {{- found.words | trim }}
+    {%- else -%}
+        {{ text }}
+    {%- endif -%}
+{%- endmacro -%}
 {%- macro introduce_tools() -%}
     {{ 'You can use these tools:\n```python\n' }}
     {%- for tool in tools -%}
@@ -110,7 +132,7 @@
     {%- if message.role == 'tool' -%}
         {{ '```tool_output\n' + text_of(message) + '\n```' }}
     {%- else -%}
-        {%- set text = text_of(message) -%}
+        {%- set text = question_of(message) if message.role == 'user' else text_of(message) -%}
         {{ text }}
         {#- One call at a time. If llama-server saw more here, it would allow several in one
             answer, and Gemma 3 then writes one after the other without an end. -#}

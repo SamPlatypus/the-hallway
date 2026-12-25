@@ -11,6 +11,7 @@ talk it into something.
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 import time
@@ -21,7 +22,7 @@ from ..errors import ConfigError, NotFound, ToolError
 from ..kit.context import Context
 from ..kit.hints import Field
 from ..kit.inline import request_of
-from ..kit.when import length_of, time_of_day
+from ..kit.when import length_of, moment_of
 from ..protocol.versions import META_ASKS
 from ..tools.tool import tool
 from .base import Connector
@@ -36,11 +37,6 @@ _HARMLESS: dict[str, Any] = {"destructive": False, "open_world": False}
 _ASKS: dict[str, Any] = {"destructive": False, "open_world": True, "meta": {META_ASKS: True}}
 _NO = "The user has not agreed. Nothing was done."
 
-#: ``tomorrow at 06:45``, ``at 7 pm``, ``2026-12-27 10:00`` or just ``07:30``.
-_MOMENT = re.compile(
-    r"(?:(today|tomorrow|\d{4}-\d\d-\d\d)[,t ]\s*)?(?:at\s+)?(.+?)(?:\s+(today|tomorrow))?",
-    re.IGNORECASE,
-)
 #: Whoever says "tomorrow" before this hour has not slept yet, and means today.
 _MORNING = 5
 _NUMBER = re.compile(r"\+?[0-9*#]{2,20}")
@@ -146,23 +142,33 @@ class Phone(Connector):
     def remind(
         self,
         ctx: Context,
-        when: Annotated[str, Field("Such as: in 20 minutes, or: at 07:30")],
+        when: Annotated[
+            str, Field("Such as: in 20 minutes, or: at 07:30, or: on January 12 at 10:30")
+        ],
         label: Annotated[str, Field("What it is for")] = "",
     ) -> str:
-        """Timer, alarm clock and reminders: rings after some time or at a time of day."""
+        """Timer, alarm clock and reminders, also for another day."""
         label = _argument(label, "")
         cancel = request_of(ctx).cancel
         about = f": {label}" if label else ""
         length = length_of(when)
-        if length is not None:
+        if length is not None and length <= _DAY:
             seconds = round(length)
-            if not 1 <= seconds <= _DAY:
-                raise ToolError("A timer can take from 1 second to 24 hours.")
+            if seconds < 1:
+                raise ToolError("A timer needs at least a second.")
             apps.set_timer(seconds, label, cancel)
             return f"The timer rings in {_length(seconds)}{about}."
-        day, hour, minute = _moment(when)
-        apps.set_alarm(hour, minute, label, cancel)
-        return f"The alarm rings {day} at {hour:02}:{minute:02}{about}."
+        now = datetime.datetime.now()
+        begin, has_time = _begin_of(when, now)
+        if has_time and (begin - now).total_seconds() <= _DAY:
+            apps.set_alarm(begin.hour, begin.minute, label, cancel)
+            day = "today" if begin.date() == now.date() else "tomorrow"
+            return f"The alarm rings {day} at {begin:%H:%M}{about}."
+        # The alarm clock knows only the next 24 hours.
+        apps.new_entry(label, begin, all_day=not has_time, cancel=cancel)
+        day = f"{begin:%A, %B} {begin.day}, {begin.year}"
+        at = f" at {begin:%H:%M}" if has_time else ""
+        return f"The calendar shows a new entry for {day}{at}{about}. Tell the user to save it."
 
     @tool(**_HARMLESS)
     def copy(
@@ -485,27 +491,28 @@ def _remove_empty(path: str) -> None:
         pass
 
 
-def _moment(text: str) -> tuple[str, int, int]:
-    """The day, the hour and the minute. An alarm clock only knows the next 24 hours."""
-    found = _MOMENT.fullmatch(text.strip())
-    at = time_of_day(found[2]) if found is not None else None
-    if found is None or at is None:
-        raise ToolError(f"{text} is not clear. Write it like: in 20 minutes, or: at 07:30.")
-    now = time.localtime()
-    day = "today" if at > (now.tm_hour, now.tm_min) else "tomorrow"
-    wanted = (found[1] or found[3] or day).lower()
-    if wanted[0].isdigit():
-        tomorrow = time.localtime(time.mktime((*now[:2], now.tm_mday + 1, 12, 0, 0, 0, 0, -1)))
-        days = {
-            time.strftime("%Y-%m-%d", each): name
-            for each, name in ((now, "today"), (tomorrow, "tomorrow"))
-        }
-        wanted = days.get(wanted, "later")
-    if wanted == "today" and day == "tomorrow":
-        raise ToolError(f"It is {time.strftime('%H:%M', now)} already.")
-    if wanted != day and not (wanted == "tomorrow" and now.tm_hour < _MORNING):
-        raise ToolError("The alarm clock can only ring within the next 24 hours.")
-    return day, *at
+def _begin_of(text: str, now: datetime.datetime) -> tuple[datetime.datetime, bool]:
+    """When something shall happen, and whether the time of day matters."""
+    length = length_of(text)
+    if length is not None and length % _DAY:
+        return now + datetime.timedelta(seconds=length), True
+    day, at = moment_of(text, now)
+    today = now.date()
+    if at is None and day in (None, today):
+        raise ToolError(
+            f"{text} is not clear. Write it like: in 20 minutes, or: at 07:30, or: on January 12 "
+            "at 10:30."
+        )
+    is_later = at is not None and at > (now.hour, now.minute)
+    means_today = now.hour < _MORNING and text.lower().split().count("tomorrow") > 0
+    if day is None or (is_later and means_today and (day - today).days == 1):
+        day = today if is_later else today + datetime.timedelta(1)
+    begin = datetime.datetime.combine(day, datetime.time(*(at or ())))
+    if day == today and begin <= now:
+        raise ToolError(f"It is {now:%H:%M} already.")
+    if day < today:
+        raise ToolError(f"{begin:%Y-%m-%d} is over. Today is {today}.")
+    return begin, at is not None
 
 
 def _length(seconds: int) -> str:

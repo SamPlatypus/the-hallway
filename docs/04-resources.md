@@ -177,6 +177,7 @@ storage, Android may not report what other apps do, so the server also looks the
 | Reading a resource | 30 s | `@resource(timeout=...)`, `Resources(timeout=)` |
 | File read at once as a resource | 4 MB; more in parts, with `?start=1&lines=500` | `app.share.folder(max_bytes=)` |
 | Text that a tool returns at once | 16 000 characters, and how to get the rest | `Hallway(max_text=)`, minus 500 |
+| Picture that `read_file` shows | 10 MB | |
 | Files listed, and searched | 1000, and 20 000 or 8 s | |
 | Old versions that are kept | 50, up to 20 MB | |
 | Rows for a model, and in a page of a table | 50, and 100 (up to 1000 with `?limit=`) | |

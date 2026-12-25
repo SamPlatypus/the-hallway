@@ -50,7 +50,7 @@ def attach(question: str, client: Client, *, room: int, images: bool = False) ->
     text = _MENTION.sub(fill, question)
     if not found:
         return question
-    pictures = []
+    pictures: list[dict[str, Any]] = []
     for name, blocks in found:
         for block in blocks:
             if block["type"] != "image":
@@ -58,13 +58,16 @@ def attach(question: str, client: Client, *, room: int, images: bool = False) ->
             if not images:
                 raise ToolError(f"This model cannot see images such as {name}")
             url = f"data:{block['mimeType']};base64,{block['data']}"
+            pictures.append({"type": "text", "text": f"{name}:"})
             pictures.append({"type": "image_url", "image_url": {"url": url}})
         words = text_of(blocks)
         if words:
             text += f"\n\n{name}:\n```\n{shorten(clean(words), room, '').strip()}\n```"
         elif not any(block["type"] == "image" for block in blocks):
             raise ToolError(f"{name} contains no text")
-    return [{"type": "text", "text": text}, *pictures] if pictures else text
+    # Pictures come first. Then the model knows them already, if the next conversation
+    # begins with the same ones.
+    return [*pictures, {"type": "text", "text": text}] if pictures else text
 
 
 def names(client: Client) -> list[str]:

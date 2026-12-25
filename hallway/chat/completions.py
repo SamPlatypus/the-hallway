@@ -40,6 +40,8 @@ START = "/v1"
 MAX_CHATS = 4
 #: Of how many apps it is known how their conversations begin.
 _MAX_OPENINGS = 16
+#: An app sends the whole conversation every time, with all the photos in it.
+_MAX_BYTES = 32 * 1024 * 1024
 #: What an app may decide about the model.
 _OPTIONS = (
     "frequency_penalty",
@@ -73,6 +75,7 @@ class ChatApi:
 
     def install(self, transport: HttpTransport) -> None:
         transport.routes[START] = self.serve
+        transport.rooms[START] = _MAX_BYTES
 
     def serve(self, exchange: Exchange) -> None:
         """Answer a request. A :data:`~hallway.transport.http.Route`."""

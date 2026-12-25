@@ -133,6 +133,19 @@ class Parser(unittest.TestCase):
             parse(data + b"5\r\nhello\r\n" * 3, max_body=12)
         self.assertEqual(caught.exception.status, 413)
 
+    def test_the_limit_can_depend_on_the_request(self):
+        data = b"POST /%s HTTP/1.1\r\nHost: a\r\nContent-Length: 15\r\n\r\nhellohellohello"
+
+        def room(request):
+            return 20 if request.path == "/large" else 10
+
+        self.assertEqual(parse(data % b"large", max_body=room)[0].body, b"hellohellohello")
+        with self.assertRaises(HttpError) as caught:
+            parse(data % b"small", max_body=room)
+        self.assertEqual(
+            (caught.exception.status, "10 bytes" in caught.exception.detail), (413, True)
+        )
+
     def test_damaged_input_never_crashes(self):
         rng = random.Random(4)
         for _ in range(4000):

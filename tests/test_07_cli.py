@@ -1,5 +1,6 @@
 """Stage 7: the commands ``chat`` and ``llama``."""
 
+import contextlib
 import io
 import json
 import os
@@ -11,13 +12,15 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 from hallway import Hallway
 from hallway.chat.attach import attach
 from hallway.chat.form import Call, write_call
+from hallway.cli import main
 from hallway.cli.flow import Flow
 from hallway.errors import ToolError
-from tests.support import ROOT, pretend_programs, wait_until
+from tests.support import ROOT, in_thread, pretend_programs, wait_until
 from tests.test_03_cli import CommandCase
 from tests.test_07_chat import AgentCase
 
@@ -165,12 +168,23 @@ class Attachments(AgentCase):
         self.assertIn("more characters were left out", found)
 
     def test_images(self):
-        text, image = self.attach("Who is in @notes/cat.png", images=True)
-        self.assertEqual(text, {"type": "text", "text": "Who is in notes/cat.png"})
+        name, image, text = self.attach("Who is in @notes/cat.png?", images=True)
+        self.assertEqual(name, {"type": "text", "text": "notes/cat.png:"})
+        self.assertEqual(text, {"type": "text", "text": "Who is in notes/cat.png?"})
         self.assertEqual(image["image_url"]["url"], "data:image/png;base64,iVBORw==")
         path = os.path.join(self.folder, "cat.png")
         self.assertEqual(self.attach(f'"@{path}"'), f'"@{path}"')
-        self.assertEqual(len(self.attach(f'@"{path}"', images=True)), 2)
+        self.assertEqual(len(self.attach(f'@"{path}"', images=True)), 3)
+        *images, text = self.attach(f'@notes/cat.png or @"{path}"', images=True)
+        kinds = [piece["type"] for piece in images]
+        self.assertEqual(kinds, ["text", "image_url", "text", "image_url"])
+        self.assertEqual(
+            (images[2]["text"], text["text"]), (f"{path}:", f"notes/cat.png or {path}")
+        )
+        with open(path, "wb") as file:
+            file.write(b"\x89PNG" + bytes(6_000_000))  # as a photo of a phone
+        _, image, _ = self.attach("@notes/cat.png", images=True)
+        self.assertGreater(len(image["image_url"]["url"]), 8_000_000)
 
     def test_what_cannot_be_used(self):
         for question, words in (
@@ -239,6 +253,43 @@ class Questions(ChatCase):
         self.succeed("chat", "--model", fake.url, stdin="What is up?")
         self.assertTrue(fake.asked()[1].endswith("\n\nWhat is up?"))
 
+    def test_an_input_that_stays_open(self):
+        """That is what Termux gives to a script behind a button on the home screen."""
+        fake = self.model("Yes")
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        with (
+            open(reader, encoding="utf-8") as stdin,
+            mock.patch("hallway.cli.chat._PIPE_SECONDS", 0.2),
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            mock.patch.object(sys, "stdin", stdin),
+        ):
+            self.assertEqual(main(["chat", "Is", "it", "5 - 3?", "--model", fake.url]), 0)
+        self.assertEqual(output.getvalue(), "Yes\n")
+        self.assertIn("write a - after the question", errors.getvalue())
+        self.assertTrue(fake.asked()[-1].endswith("Is it 5 - 3?"))
+
+    def test_a_slow_program(self):
+        """With a - at the end, there is time for it."""
+        fake = self.model("Yes")
+        reader, writer = os.pipe()
+
+        def write():
+            time.sleep(0.4)
+            os.write(writer, b"Late news")
+            os.close(writer)
+
+        with (
+            open(reader, encoding="utf-8") as stdin,
+            mock.patch("hallway.cli.chat._PIPE_SECONDS", 0.1),
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(sys, "stdin", stdin),
+        ):
+            in_thread(write)
+            self.assertEqual(main(["chat", "What is new?", "-", "--model", fake.url]), 0)
+        self.assertTrue(fake.asked()[-1].endswith("What is new?\n\n```\nLate news\n```"))
+
     def test_only_the_answer(self):
         """A program that reads it gets nothing else, not even signs for a terminal."""
         pretend_programs(
@@ -247,7 +298,8 @@ class Questions(ChatCase):
             termux_tts_speak="cat > /dev/null",
         )
         fake = self.model("Noon")
-        found = self.run_command("chat", "--voice", "--once", "--model", fake.url)
+        with mock.patch("hallway.cli.chat._has_input", side_effect=AssertionError):
+            found = self.run_command("chat", "--voice", "--once", "--model", fake.url)
         self.assertEqual(found, (0, "Noon\n", "> how late is it\n"))
         self.assertTrue(fake.asked()[0].endswith("how late is it"))
 

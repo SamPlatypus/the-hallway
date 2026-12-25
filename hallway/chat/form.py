@@ -27,6 +27,8 @@ CALL, RESULT, END = "```tool_call\n", "```tool_output\n", "\n```"
 #: A model that has written this much of :data:`CALL` wants to use a tool. Small
 #: ones often get the rest wrong, so the grammar does not leave them the choice.
 _START = "```tool"
+#: Next to a picture, Gemma 3 leaves out the signs in front of it.
+_NAKED = CALL.lstrip("`")
 #: What a call begins with if a model forgets the line before.
 _BARE = '{"name": "'
 _HOW = """To use a tool, write nothing but the call, like this:
@@ -301,14 +303,16 @@ def grammar(tools: Iterable[Tool], *, may_call: bool = True) -> str:
     """What the model may write: a call, or some text and then maybe a call."""
     rules = Rules()
     if not may_call:
-        return rules.write(rules.text(_START, None, never="{"))
+        return rules.write(rules.text({_START: None, _NAKED: None}, never="{"))
     ways = []
     for tool in tools:
         start = f'{{"name": {json.dumps(tool["name"], ensure_ascii=False)}, "arguments": '
         ways.append(f"{literal(start)} {rules.value(tool['inputSchema'], tool['name'])}")
     call = rules.add("call", f"({' | '.join(ways)}) {literal('}')}")
     fenced = rules.add("fenced", f"{literal(CALL.removeprefix(_START))} {call} {literal(END)}")
-    return rules.write(f"{call} | {rules.text(_START, fenced, never='{')}")
+    naked = rules.add("naked", f"{call} ({literal(END)})?")
+    text = rules.text({_START: fenced, _NAKED: naked}, never="{")
+    return rules.write(f"{call} | {text}")
 
 
 def write_call(call: Call) -> str:
@@ -401,9 +405,8 @@ class _WrittenReading(Reading):
 
     def _take(self, delta: dict[str, Any]) -> str:
         self._all += delta.get("content") or ""
-        starts = [at for start in (_START, _BARE) if (at := self._all.find(start)) >= 0]
-        if starts:
-            at = min(starts)
+        at = self._first(_START, _NAKED, _BARE)
+        if at >= 0:
             # After an answer, a call without its first line is an afterthought.
             self.is_complete = self._all.startswith(_BARE, at) and bool(self._all[:at].strip())
             return self._show(at)
@@ -411,11 +414,15 @@ class _WrittenReading(Reading):
         end = len(self._all)
         held = [
             size
-            for start in (_START, _BARE)
+            for start in (_START, _NAKED, _BARE)
             for size in range(1, len(start))
             if self._all.endswith(start[:size])
         ]
         return self._show(end - max(held, default=0))
+
+    def _first(self, *starts: str) -> int:
+        """Where the first of these begins, or -1."""
+        return min((at for start in starts if (at := self._all.find(start)) >= 0), default=-1)
 
     def _show(self, end: int) -> str:
         new = self._all[self._shown : end]
@@ -428,7 +435,7 @@ class _WrittenReading(Reading):
             self.text = self.text.rstrip()
             self.reason = "stop"
             return ""
-        at = self._all.find(_START)
+        at = self._first(_START, _NAKED)
         if at < 0 and not self._all.lstrip().startswith(_BARE):
             return self._show(len(self._all))
         self.text = self._all[: max(at, 0)].strip()

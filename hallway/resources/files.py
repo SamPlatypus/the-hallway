@@ -36,6 +36,8 @@ DIRECTORY = "inode/directory"
 MAX_LISTED = 1000
 #: How many files a search looks at.
 MAX_WALKED = 20_000
+#: Photos of a phone have some megabytes. The server of a model makes them smaller.
+MAX_IMAGE_BYTES = 10_000_000
 #: Suggestions while somebody types have to come quickly.
 _COMPLETE_SECONDS = 1.0
 _MAX_LINE = 64 * 1024
@@ -275,17 +277,20 @@ class _FileTemplate(Resource):
         if os.path.isdir(full):
             return Embedded(uri, listing(folder, path), DIRECTORY)
         file, status = folder.open(path)
+        kind = mime.by_name(full)
+        room = folder.max_bytes
+        if kind is not None and kind.startswith("image/"):
+            room = max(room, MAX_IMAGE_BYTES)  # it has no parts that could be read instead
         with file:
             if start > 1 or lines is not None:
-                part = read_lines(file, folder.label(full), max(1, start), lines, folder.max_bytes)
-                return Embedded(uri, part.text, mime.by_name(full) or "text/plain")
-            if status.st_size > folder.max_bytes:
+                part = read_lines(file, folder.label(full), max(1, start), lines, room)
+                return Embedded(uri, part.text, kind or "text/plain")
+            if status.st_size > room:
                 raise ToolError(
                     f"{folder.label(full)} has {size_text(status.st_size)}, which is too much at "
                     f"once. If it is text, read a part: {uri}?start=1&lines=500"
                 )
-            data = file.read(folder.max_bytes)
-        kind = mime.by_name(full)
+            data = file.read(room)
         text_or_none = mime.decode(data) if kind is None or mime.is_text(kind) else None
         if text_or_none is not None:
             return Embedded(uri, text_or_none, kind or "text/plain")

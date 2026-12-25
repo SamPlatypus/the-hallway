@@ -36,7 +36,6 @@ MAX_ENTRIES = 100
 #: If there are not more files, all of them are named when one is not found.
 MAX_HINTS = 12
 MAX_NEWEST = 30
-MAX_IMAGE_BYTES = 2_000_000
 #: What the notes around a result need, such as how to read on.
 _NOTE_CHARS = 300
 #: How many replaced files are kept, and how large they may be together.
@@ -236,8 +235,8 @@ class Files:
         file, status = folder.open(inside)
         with file:
             if kind is not None and not mime.is_text(kind):
-                if kind.startswith("image/") and status.st_size <= MAX_IMAGE_BYTES:
-                    return Image(file.read(MAX_IMAGE_BYTES), kind)
+                if kind.startswith("image/") and status.st_size <= files.MAX_IMAGE_BYTES:
+                    return Image(file.read(files.MAX_IMAGE_BYTES), kind)
                 raise ToolError(
                     f"{label} is not a text ({kind}, {size_text(status.st_size)}), so it cannot "
                     "be read here."

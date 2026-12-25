@@ -155,6 +155,8 @@ class HttpTransport(Transport):
         self.server: Server | None = None
         #: What else can be reached besides MCP: by the beginning of the path.
         self.routes: dict[str, Route] = {}
+        #: How large a request to a route may be, if messages of MCP may not be so large.
+        self.rooms: dict[str, int] = {}
         self.sessions: dict[str, _Session] = {}
         self._reactor = Reactor()  # replaced by the server's when it starts
         self._acceptor: Acceptor | None = None
@@ -178,6 +180,19 @@ class HttpTransport(Transport):
             if path == start or path.startswith(f"{start}/"):
                 return Exchange(client, request, route)
         return Exchange(client, request, None)
+
+    def room(self, request: HttpRequest) -> int:
+        """How large the body of a request may be.
+
+        It arrives before anybody checks who asks. So whoever does not know the
+        password cannot fill the memory with more than what is usual.
+        """
+        assert self.server is not None
+        room = self.server.limits.max_message_bytes
+        for start, more in self.rooms.items():
+            if request.path.startswith(f"{start}/") and self.check_token(request):
+                room = max(room, more)
+        return room
 
     def endpoint(self) -> dict[str, str]:
         return {"type": "http", "url": self.url}
@@ -354,7 +369,7 @@ class _HttpClient:
         assert transport.server is not None
         self.transport = transport
         self.reactor = transport._reactor
-        self.parser = RequestParser(max_body=transport.server.limits.max_message_bytes)
+        self.parser = RequestParser(max_body=transport.room)
         self.exchange: Exchange | None = None
         self.last_active = time.monotonic()
         self.closing = False

@@ -14,7 +14,7 @@ import time
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 REASONS = {
     200: "OK",
@@ -93,11 +93,17 @@ class RequestParser:
     _HEAD, _BODY, _CHUNK, _CHUNK_DATA, _TRAILER = range(5)
 
     def __init__(
-        self, *, max_head: int = 64 * 1024, max_headers: int = 100, max_body: int = 4 * 1024 * 1024
+        self,
+        *,
+        max_head: int = 64 * 1024,
+        max_headers: int = 100,
+        max_body: int | Callable[[HttpRequest], int] = 4 * 1024 * 1024,
     ) -> None:
+        """``max_body`` can also depend on the request, of which only the head is known then."""
         self._max_head = max_head
         self._max_headers = max_headers
-        self._max_body = max_body
+        self._room = max_body
+        self._max_body = 0  # for the current request
         self._buffer = bytearray()
         self._state = self._HEAD
         self._request: HttpRequest | None = None
@@ -221,6 +227,7 @@ class RequestParser:
             request.keep_alive = "keep-alive" in connection
         self._request = request
         self._body = bytearray()
+        self._max_body = self._room(request) if callable(self._room) else self._room
         encoding = headers.get("transfer-encoding")
         length = headers.get("content-length")
         if encoding is not None:

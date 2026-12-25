@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 
-from hallway import Hallway, LocalModel, tool
+from hallway import Hallway, Image, LocalModel, tool
 from hallway.chat import form
 from hallway.chat.agent import Agent, _recent, _size
 from hallway.chat.form import Call, Native, Written
@@ -149,6 +149,9 @@ class Grammars(unittest.TestCase):
             call,
             f"Let me see. {call}",
             '{"name": "now", "arguments": {}}',
+            'tool_call\n{"name": "now", "arguments": {}}',
+            'tool_call\n{"name": "now", "arguments": {}}\n```',
+            "A tool_call is a tool\ntool, and total ``too``.",
             form.write_call(Call("read_file", {"path": "a.md", "start": 5})),
         ]
         bad = [
@@ -159,6 +162,8 @@ class Grammars(unittest.TestCase):
             f"{call} And now?",
             "```tool_output\nThe battery is full.\n```",  # it must not invent results
             form.write_call(Call("delete_everything", {})),
+            'tool_call\n{"name": "delete_everything", "arguments": {}}',
+            "tool_call\nnow()",
             form.write_call(Call("read_file", {})),
             form.write_call(Call("read_file", {"path": 5})),
             form.write_call(Call("read_file", {"start": 5, "path": "a.md"})),
@@ -177,6 +182,8 @@ class Grammars(unittest.TestCase):
         grammar = Grammar(form.grammar([READ], may_call=False))
         self.assertTrue(grammar.accepts("It is ```code```."))
         self.assertFalse(grammar.begins("```tool"))
+        self.assertTrue(grammar.accepts("It is a tool_call."))
+        self.assertFalse(grammar.begins("tool_call\n"))
         self.assertFalse(grammar.begins('{"name"'))
 
 
@@ -309,6 +316,8 @@ class Forms(unittest.TestCase):
             "```python\nx\n```",
             "a `",
             "```too",
+            "What to",
+            "A tool_call",
             "{",
             "x {",
         ):
@@ -322,6 +331,17 @@ class Forms(unittest.TestCase):
         bare = '{"name": "now", "arguments": {}}'
         shown, reading = read(Written().reading(), pieces(bare, 5))
         self.assertEqual((shown, reading.calls), ("", [Call("now", {})]))
+        # Next to a picture, half of that line is there.
+        for text, before in (
+            (f"tool_call\n{bare}", ""),
+            (f"Well.\ntool_call\n{bare}\n```", "Well."),
+        ):
+            for cuts in ((), (3,), range(1, len(text))):
+                with self.subTest(text, cuts=cuts):
+                    shown, reading = read(Written().reading(), pieces(text, *cuts))
+                    self.assertEqual((shown.strip(), reading.text), (before, before))
+                    self.assertEqual(reading.calls, [Call("now", {})])
+                    self.assertFalse(reading.is_complete)
         # After an answer it is not a call but a bad habit.
         reading = Written().reading()
         shown = reading.take(pieces(f"Buenos días.\n{bare}")[0])
@@ -723,8 +743,6 @@ class Agents(AgentCase):
             self.agent(fake).ask("Hi")
 
     def test_images(self):
-        from hallway import Image
-
         def photo() -> Image:
             return Image(b"\x89PNG", "image/png")
 
@@ -732,10 +750,40 @@ class Agents(AgentCase):
         self.run_steps(self.agent(fake, photo), "Look")
         content = fake.requests[-1][2]["messages"][-1]["content"]
         self.assertEqual([part["type"] for part in content], ["text", "image_url"])
+        self.assertIn("[a picture]", content[0]["text"])
         self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
         fake = self.model(call("photo"), "A cat")
         steps, _ = self.run_steps(self.agent(fake, photo), "Look")
         self.assertIn("which you cannot see", next(s.text for s in steps if s.kind == "result"))
+
+    def test_looks_only_once(self):
+        """A phone needs a minute or more to look at a picture."""
+
+        def photo(number: int = 1) -> Image:
+            return Image(b"\x89PNG%d" % number, "image/png")
+
+        url = "data:image/png;base64,iVBORzE="
+        question = [
+            {"type": "text", "text": "cat:"},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]
+        for seen in (question, [{"type": "image_url", "image_url": url}]):
+            fake = self.model(call("photo"), "A cat", call("photo", number=2), "A dog", images=True)
+            agent = self.agent(fake, photo)
+            steps, messages = self.run_steps(agent, seen)
+            text = next(step.text for step in steps if step.kind == "result")
+            self.assertEqual(text, "This is the picture that you see above.")
+            messages.append({"role": "user", "content": "And the other?"})
+            self.assertIn(
+                "[a picture]", [s.text for s in agent.run(messages) if s.kind == "result"]
+            )
+            # Without that tool, there is nothing to say about it.
+            self.assertNotIn("do not open", json.dumps(fake.requests[0][2]["messages"]))
+        # Something that did not fit into its memory any more, it has to see again.
+        agent._recent = ()
+        block = {"type": "image", "mimeType": "image/png", "data": "iVBORzE="}
+        content = agent._content({"content": [block]})
+        self.assertEqual([piece["type"] for piece in content], ["text", "image_url"])
 
     def test_knows_the_files(self):
         folder = os.path.join(self.tempdir(), "notes")
@@ -749,10 +797,53 @@ class Agents(AgentCase):
         steps, _ = self.run_steps(self.agent(fake, app=app), "What is to do?")
         first = json.dumps(fake.requests[0][2]["messages"])
         self.assertIn("notes/rome.md, notes/todo.md", first)
+        self.assertNotIn("pictures", first)
         # The server knows how much the model can take, and says how to go on.
         result = next(s.text for s in steps if s.kind == "result")
         self.assertLess(len(result), 8192 * 0.31 * 3.3)
         self.assertRegex(result, r"\[There is more. Continue with start=\d+.\]$")
+
+    def test_a_picture_in_the_question(self):
+        """The model knows that it sees it, and does not look for a file."""
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        words = {"type": "text", "text": "Who is it?"}
+        one = "You see this picture already, so do not open it with read_file."
+        two = "You see these pictures already, so do not open them with read_file."
+        for content, note, at in (
+            ([image, words], one, 1),
+            ([words, image], one, 2),
+            ([image, words, image, words], two, 3),
+            ([words], None, None),
+        ):
+            app = Hallway("test", calls_per_minute=0)
+            app.share.folder(self.tempdir(), name="notes")
+            fake = self.model("A cat", images=True)
+            _, messages = self.run_steps(self.agent(fake, app=app), content)
+            self.assertEqual(messages[0]["content"], content)  # the user has not said that
+            sent = fake.requests[-1][2]["messages"][-1]["content"]
+            notes = [i for i, piece in enumerate(sent) if "do not open" in piece.get("text", "")]
+            with self.subTest(note=note, at=at):
+                if note is None:
+                    self.assertEqual(notes, [])
+                    continue
+                first = sent.index(content[0])
+                self.assertEqual((sent[notes[0]]["text"], notes), (note, [first + at]))
+
+    def test_a_picture_in_a_shared_folder(self):
+        """A model that can see has to know that this is possible."""
+        folder = os.path.join(self.tempdir(), "notes")
+        os.mkdir(folder)
+        with open(os.path.join(folder, "card.jpg"), "wb") as file:
+            file.write(b"\xff\xd8\xff" + bytes(5_000_000))  # as large as a photo of a phone
+        app = Hallway("test", calls_per_minute=0)
+        app.share.folder(folder)
+        fake = self.model(call("read_file", path="card.jpg"), "On Tuesday", images=True)
+        self.run_steps(self.agent(fake, app=app), "When is it?")
+        self.assertIn(
+            "read_file also shows you pictures", json.dumps(fake.requests[0][2]["messages"])
+        )
+        content = fake.requests[-1][2]["messages"][-1]["content"]
+        self.assertGreater(len(content[1]["image_url"]["url"]), 5_000_000)
 
 
 class Memory(AgentCase):
@@ -847,19 +938,60 @@ class Template(unittest.TestCase):
             with self.subTest(words):
                 self.assertIn(words.replace("\n", "\\n"), text)
 
-    def test_the_whole_text_is_the_same(self):
+    def template(self):
+        """What makes a text of messages and tools."""
         try:
             import jinja2
         except ImportError:
             self.skipTest("needs jinja2")
         # jinja2 is not installed on phones, so this runs only where it is.
-        from hallway.chat import agent
-
         environment = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
         environment.filters["tojson"] = lambda value: json.dumps(value, ensure_ascii=False)
         path = os.path.join(os.path.dirname(form.__file__), "gemma3.jinja")
         with open(path, encoding="utf-8") as file:
             template = environment.from_string(file.read())
+
+        def render(messages, tools):
+            functions = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": each["name"],
+                        "description": each["description"],
+                        "parameters": each["inputSchema"],
+                    },
+                }
+                for each in tools
+            ]
+            return template.render(
+                messages=messages, tools=functions, bos_token="<bos>", add_generation_prompt=True
+            )
+
+        return render
+
+    def test_pictures_come_first(self):
+        """And after them, that there is no need to look for them."""
+        render = self.template()
+        one = "You see this picture already, so do not open it with read_file.\n"
+        two = "You see these pictures already, so do not open them with read_file.\n"
+        for mark in ("<__media__>", "<__media_a1B2__>", "<start_of_image>"):
+            for content, expected in (
+                (f"Who > what?{mark}", f"{mark}{one}Who > what?<end_of_turn>"),
+                (f"{mark}Who?", f"{mark}{one}Who?<end_of_turn>"),
+                (f"One{mark}Two\nThree{mark}", f"{mark}{mark}{two}One\nTwo\nThree<end_of_turn>"),
+            ):
+                messages = [{"role": "user", "content": content}]
+                with self.subTest(content):
+                    self.assertIn(f"\n\n{expected}", render(messages, [NOW]))
+                    self.assertIn(f"{content}<end_of_turn>", render(messages, []))
+        pieces = [{"type": "text", "text": "Who?"}, {"type": "image"}]
+        text = render([{"role": "user", "content": pieces}], [NOW])
+        self.assertIn(f"<start_of_image>{one}Who?<end_of_turn>", text)
+
+    def test_the_whole_text_is_the_same(self):
+        from hallway.chat import agent
+
+        render = self.template()
         wanted = Call("read_file", {"path": "ä.md"}, "c1")
         messages = [
             {"role": "user", "content": " Hi \n"},
@@ -872,23 +1004,7 @@ class Template(unittest.TestCase):
             request = Written().request(
                 "Be nice.", tools, messages, rules=agent._RULES, may_call=True
             )
-            functions = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": each["name"],
-                        "description": each["description"],
-                        "parameters": each["inputSchema"],
-                    },
-                }
-                for each in tools
-            ]
-            text = template.render(
-                messages=[{"role": "system", "content": "Be nice."}, *messages],
-                tools=functions,
-                bos_token="<bos>",
-                add_generation_prompt=True,
-            )
+            text = render([{"role": "system", "content": "Be nice."}, *messages], tools)
             self.assertEqual(text, _gemma(request["messages"]))
 
 
