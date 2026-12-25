@@ -122,14 +122,14 @@ def _last(home: Home) -> str:
 
 
 def _check_memory(model: ModelFile, room: int) -> None:
-    total = facts.memory().get("total")
-    needed = server.memory_for(model, room)
-    if not total or needed < total * server.MEMORY_SHARE:
+    if not server.is_too_large(model, room):
         return
+    needed, total = server.memory_for(model, room), facts.memory()["total"]
     print(
         styled(
             f"This model needs about {needed / 1e9:.1f} GB of memory, and there are only "
-            f"{total / 1e9:.1f} GB. Android may end it. A smaller one would be safer.",
+            f"{total / 1e9:.1f} GB. It will be slow, and Android may end it. "
+            "A smaller one would be better.",
             "yellow",
             sys.stderr,
         ),
@@ -217,7 +217,8 @@ def _why_ended(code: int, log: str) -> str:
     if code == -signal.SIGKILL:
         return (
             "Android has ended llama-server, probably because it needs too much memory. "
-            "Close other apps, or use a smaller model or a shorter --context"
+            "Close other apps, or use a smaller model or a shorter --context. It is slower, "
+            "but needs less memory with: hallway llama -- --no-repack"
         )
     try:
         with open(log, encoding="utf-8", errors="replace") as file:

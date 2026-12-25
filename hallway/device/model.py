@@ -86,8 +86,9 @@ class LocalModel(LocalService):
         ``name``, and from llama-server also ``context`` (for how many tokens
         there is room), ``tools`` (whether its chat template knows them),
         ``ours`` (whether this is the template of :mod:`hallway.chat`),
-        ``system`` (whether it knows a system prompt), ``images``, and ``build``
-        (the version of llama-server). Raises :class:`ToolError` if nobody answers.
+        ``system`` (whether it knows a system prompt), ``images``, ``build`` (the
+        version of llama-server), and ``asleep`` (whether it has left the memory
+        until the next question). Raises :class:`ToolError` if nobody answers.
         """
         try:
             facts = self._get("/props", seconds)
@@ -107,6 +108,7 @@ class LocalModel(LocalService):
             ("system", abilities.get("supports_system_role")),
             ("images", (facts.get("modalities") or {}).get("vision")),
             ("build", facts.get("build_info")),
+            ("asleep", facts.get("is_sleeping")),
         ):
             if value is not None:
                 found[name] = value

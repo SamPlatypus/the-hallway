@@ -8,7 +8,7 @@ files, which ``hallway llama`` does. After that, it takes a moment.
 The file also helps when somebody else has used the model in between, such as a
 tool that lets it summarize something. There is only room for one conversation:
 to keep a second one in memory, a model with 4 billion parameters needs half a
-gigabyte.
+gigabyte. And it helps when the model has left the memory for a while.
 """
 
 from __future__ import annotations
@@ -57,7 +57,8 @@ class Kept:
         anybody knows from nobody else, there is nothing to do.
         """
         before, task = self._last
-        known = before == beginning and (task is None or self.model.last_task() == task)
+        known = before == beginning and not self._is_asleep()
+        known = known and (task is None or self.model.last_task() == task)
         known = known or self._ask("restore", self._name(beginning))
         self._last = (beginning if known else "", None)
         return known
@@ -82,6 +83,13 @@ class Kept:
     def note(self, beginning: str) -> None:
         """The model has just answered a conversation that begins like this."""
         self._last = (beginning, self.model.last_task())
+
+    def _is_asleep(self) -> bool:
+        """Whether it has left the memory, and has forgotten everything with that."""
+        try:
+            return bool(self.model.about().get("asleep"))
+        except ToolError:
+            return False
 
     def _name(self, beginning: str) -> str:
         """The same text means something else to another model, or to another version."""

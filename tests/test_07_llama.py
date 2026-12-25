@@ -181,7 +181,8 @@ class Commands(ServerCase):
         self.known = {
             *("--model", "--port", "--ctx-size", "--parallel", "--ctx-checkpoints"),
             *("--cache-ram", "--slot-save-path", "--threads", "--chat-template-file"),
-            *("--mcp-servers-config", "--api-key-file", "--swa-full"),
+            "--sleep-idle-seconds",
+            *("--mcp-servers-config", "--api-key-file", "--swa-full", "--no-repack"),
         }
         self.memory = {"total": 12_000_000_000}
         patch = mock.patch.object(llama.facts, "memory", side_effect=lambda: self.memory)
@@ -195,12 +196,10 @@ class Commands(ServerCase):
         more = options.get("more", ())
         words = found[1 : len(found) - len(more)]
         self.assertEqual(found[len(found) - len(more) :], [*more])
-        if self.is_full:
-            words.insert(words.index("--swa-full") + 1, "")
+        for name in ("--swa-full", "--no-repack"):  # They have no value.
+            if name in words:
+                words.insert(words.index(name) + 1, "")
         return dict(zip(words[::2], words[1::2], strict=True))
-
-    #: Whether the command has the only option without a value.
-    is_full = True
 
     def test_for_a_phone(self):
         with mock.patch.object(llama, "fast_cores", return_value=(4, 5, 6, 7)):
@@ -208,6 +207,7 @@ class Commands(ServerCase):
         self.assertEqual(options["--model"], self.model.path)
         self.assertEqual(options["--parallel"], "1")
         self.assertEqual(options["--ctx-size"], "8192")
+        self.assertEqual(options["--sleep-idle-seconds"], "600")
         self.assertEqual(options["--threads"], "4")
         self.assertTrue(os.path.isfile(options["--chat-template-file"]))
         self.assertEqual(options["--api-key-file"], self.home.model_key)
@@ -219,9 +219,11 @@ class Commands(ServerCase):
         self.assertEqual(self.command()["--ctx-size"], "2048")
         self.model.context = 0
         self.assertEqual(self.command()["--ctx-size"], "8192")
+        self.assertIn("--swa-full", self.command())
         # Remembering all tokens in all layers would need more than going back to a few states.
-        self.is_full = False
-        self.assertEqual(self.command(context=20000)["--ctx-size"], "20000")
+        options = self.command(context=20000)
+        self.assertEqual(options["--ctx-size"], "20000")
+        self.assertNotIn("--swa-full", options)
 
     def test_little_memory(self):
         self.model.size = 4_130_000_000
@@ -231,6 +233,10 @@ class Commands(ServerCase):
             with self.subTest(total):
                 self.memory = {"total": int(total * 1e9)} if total else {}
                 self.assertEqual(llama.room_for(self.model), room)
+        for total, needs_less in ((7.4, False), (7.0, False), (6.0, True), (0.0, False)):
+            with self.subTest(total):
+                self.memory = {"total": int(total * 1e9)} if total else {}
+                self.assertEqual("--no-repack" in self.command(), needs_less)
         self.memory = {"total": 1_000_000_000}
         self.assertEqual(self.command(context=6000)["--ctx-size"], "6000")
         self.model.context = 6000  # Half of it would be too little.
@@ -437,6 +443,10 @@ class Keeping(AgentCase):
         self.fake.status = None
         task = 7
         self.assertEqual(ask(), [])
+        self.fake.pages["/props"][1]["is_sleeping"] = True
+        self.assertEqual(ask(), ["restore"])
+        self.fake.pages["/props"][1]["is_sleeping"] = False
+        self.assertEqual(ask(), [])
         # Other servers do not tell. Then it makes no difference either.
         for page in ((404, {}), (200, {}), (200, []), (200, [{"id": 0}]), (200, [5])):
             self.fake.pages["/slots"] = page
@@ -627,7 +637,7 @@ class Llama(ChatCase):
         self.install("sys.exit('unknown model architecture')")
         self.fail_with("unknown model architecture", "llama", "--port", port)
         self.install("import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
-        self.fail_with("too much memory", "llama", "--port", port)
+        self.fail_with("needs less memory with", "llama", "--port", port)
         path = os.path.join(self.phone, "models", "tiny.gguf")
         with (
             mock.patch("hallway.device.facts.memory", return_value={"total": 900_000_000}),

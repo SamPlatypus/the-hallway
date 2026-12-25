@@ -46,6 +46,10 @@ CHECKPOINTS = 4
 #: parameters needs more than 500 for each of them, which is a lot on a phone. Instead,
 #: ``hallway chat`` lets it remember the tools from a file. See :mod:`hallway.chat.kept`.
 CACHE_MB = 0
+#: After so many seconds without a question, the model leaves the memory, and the next
+#: question brings it back. Some gigabytes that nobody uses are the first thing that
+#: Android looks for when another app needs memory, and then it ends the whole program.
+SLEEP_SECONDS = 600
 #: How long a tool may take. The server of the tools ends them sooner.
 _TOOL_MS = 600_000
 _TEMPLATE = "gemma3.jinja"
@@ -97,6 +101,7 @@ def command(
         "--parallel": 1,
         "--ctx-checkpoints": CHECKPOINTS,
         "--cache-ram": CACHE_MB,
+        "--sleep-idle-seconds": SLEEP_SECONDS,
         "--slot-save-path": home.llama,
     }
     if room <= CONTEXT:
@@ -104,6 +109,11 @@ def command(
         # forgets the others there. Then every new conversation reads all the tools
         # again. Up to this room, remembering them needs no more than the checkpoints.
         options["--swa-full"] = None
+    if is_too_large(model, room):
+        # Usually the weights are copied into the order that suits the processor. Such a
+        # copy has to stay in memory. What is only in the file, Android can read again,
+        # and then it need not end the program. It is slower, though.
+        options["--no-repack"] = None
     cores = fast_cores()
     if cores:
         options["--threads"] = len(cores)
@@ -125,11 +135,16 @@ def memory_for(model: ModelFile, room: int) -> int:
     return model.size + (model.token_bytes or _TOKEN_BYTES) * room + _MORE_BYTES
 
 
+def is_too_large(model: ModelFile, room: int) -> bool:
+    """Whether the model needs more memory than this phone can spare."""
+    total = facts.memory().get("total", 0)
+    return bool(total) and memory_for(model, room) > total * MEMORY_SHARE
+
+
 def room_for(model: ModelFile) -> int:
     """For how many tokens there should be room on this phone."""
     room = min(CONTEXT, model.context or CONTEXT)
-    total = facts.memory().get("total", 0)
-    while total and room // 2 >= MIN_CONTEXT and memory_for(model, room) > total * MEMORY_SHARE:
+    while room // 2 >= MIN_CONTEXT and is_too_large(model, room):
         room //= 2
     return room
 
