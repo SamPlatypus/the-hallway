@@ -286,8 +286,8 @@ class Agent:
         started = time.monotonic()
         request = {"prompt": beginning, "n_predict": 0, "id_slot": 0}
         yield from _progress(self.model.stream("/completion", request, cancel=cancel))
-        if time.monotonic() - started > WORTH_SECONDS:
-            self._kept.keep(beginning)
+        if time.monotonic() - started < WORTH_SECONDS or not self._kept.keep(beginning):
+            self._kept.note(beginning)
 
     def _beginning(self, tools: Sequence[Tool]) -> str:
         """What is the same in every conversation, as the model reads it.
@@ -333,6 +333,7 @@ class Agent:
         known: list[Call] = []  # whose results have not changed since
         before = ""
         read = written = 0
+        was_silent = False
         while True:
             may_call = rounds < self.max_rounds
             if not may_call:
@@ -361,6 +362,11 @@ class Agent:
             self.usage = (read, written)
             if reading.reason is None:
                 raise ToolError("The language model has stopped in the middle of its answer.")
+            if reading.is_cut and may_call:
+                raise ToolError(
+                    "The language model has begun to use a tool, but did not finish the call, "
+                    "so it was not carried out. Ask for less at once."
+                )
             wanted = reading.calls if may_call else []
             calls = [call for i, call in enumerate(wanted) if call not in known + wanted[:i]]
             if wanted and not calls:
@@ -368,10 +374,17 @@ class Agent:
                 # without another tool, it says what it knows.
                 rounds = self.max_rounds
                 continue
-            if not calls and not reading.text and not before and messages[-1]["role"] == "tool":
-                # It thinks that there is nothing more to say, once a tool has done the work.
-                reading.text = _result_text(messages[-1]["content"])
-                yield Step(TEXT, reading.text)
+            if not calls and not reading.text and not before:
+                if messages[-1]["role"] == "tool":
+                    # It thinks that there is nothing more to say, once a tool has done the work.
+                    reading.text = _result_text(messages[-1]["content"])
+                    yield Step(TEXT, reading.text)
+                elif was_silent:
+                    raise ToolError("The language model says nothing to that. Ask in other words.")
+                else:
+                    # Small models are silent once in a hundred times, and not twice.
+                    was_silent = True
+                    continue
             messages.append(_spoken(reading, calls, len(messages)))
             if not calls:
                 yield Step(END, reading.reason)

@@ -387,7 +387,7 @@ class Keeping(AgentCase):
         self.assertIn("def echo", read[0]["prompt"])
         self.assertNotIn(time.strftime("%Y"), read[0]["prompt"])
         # It is loaded again at once, without the states that nobody needs.
-        self.assertEqual(self.slots(), ["restore", "save", "restore"])
+        self.assertEqual(self.slots(), ["save", "restore"])
         self.assertEqual(self.paths()[-1], "/v1/chat/completions")
         # After the next start of llama-server, it remembers.
         self.prepare(echo)
@@ -400,11 +400,23 @@ class Keeping(AgentCase):
         return [path.partition("=")[2] for path in self.paths() if "/slots/0" in path]
 
     def test_not_worth_it(self):
+        """There is no file, and to ask for one would make llama-server forget everything."""
         agent = self.agent(self.fake, kept=self.kept())
         self.fake.requests.clear()
         list(agent.prepare())
-        self.assertIn("/completion", self.paths())
-        self.assertEqual(self.slots(), ["restore", "restore"])
+        self.assertEqual(self.paths().count("/completion"), 1)
+        agent.ask("Hi")
+        list(agent.recall())
+        self.assertEqual(self.paths().count("/completion"), 1)
+        self.assertEqual(self.slots(), [])
+
+    def test_a_folder_elsewhere(self):
+        """What the model has written for this program can be used, wherever it is."""
+        found = Kept(LocalModel(self.fake.url), "/nowhere")
+        self.assertTrue(found.keep("some tools"))
+        found.note("other tools")
+        self.assertTrue(found.recall("some tools"))
+        self.assertFalse(found.recall("other tools"))
 
     def test_without_files(self):
         agent = self.agent(self.fake)
@@ -495,7 +507,7 @@ class Keeping(AgentCase):
                 list(agents[index].recall())
             agents[index].ask("Hi")
             found.append(self.slots())
-        new = ["restore", "save", "restore"]
+        new = ["save", "restore"]
         self.assertEqual(found, [new, [], new, [], ["restore"]])
 
     def test_new_tools(self):
@@ -505,9 +517,6 @@ class Keeping(AgentCase):
         with mock.patch("hallway.chat.agent.WORTH_SECONDS", 0):
             list(agent.prepare())
         app.tools.remove("echo")
-        self.fake.requests.clear()
-        agent.ask("Hi")
-        self.assertEqual(self.slots(), ["restore"])  # which finds none
         self.fake.requests.clear()
         agent.ask("Hi")
         self.assertEqual(self.slots(), [])

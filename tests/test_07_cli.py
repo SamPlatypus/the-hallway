@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pty
+import re
 import select
 import stat
 import subprocess
@@ -17,7 +18,7 @@ from unittest import mock
 from hallway import Hallway
 from hallway.chat.attach import attach
 from hallway.chat.form import Call, write_call
-from hallway.cli import main
+from hallway.cli import chat as chat_command, main
 from hallway.cli.flow import Flow
 from hallway.errors import ToolError
 from tests.support import ROOT, in_thread, pretend_programs, wait_until
@@ -493,8 +494,8 @@ class Conversations(ChatCase):
         screen.wait_for("> ")
         screen.type("Light!\n")
         screen.wait_for("→ lamp(on=true)")
-        screen.wait_for("May I do this?  lamp(on=true)")
-        screen.wait_for("[a]lways: ")
+        asked = screen.wait_for("[a]lways: ")
+        self.assertEqual(asked.strip(), "May I do this? [y]es, [n]o,")
         screen.type("what?\n")
         screen.wait_for("[a]lways: ")
         screen.type("a\n")
@@ -513,6 +514,21 @@ class Conversations(ChatCase):
         screen.type("green\n")
         screen.wait_for("You said green")
         screen.wait_for("Nice.")
+
+    def test_a_long_call(self):
+        """The line above is too short for it, so all of it stands in the question."""
+        long = Call("write", {"text": "x" * 200})
+        for call_, shown in ((Call("lamp", {"on": True}), ""), (long, f"{long}\n")):
+            with (
+                self.subTest(shown[:20]),
+                mock.patch.object(chat_command, "width", return_value=50),
+                mock.patch.object(chat_command, "_read", side_effect=["?", "Yes"]) as read,
+                mock.patch.object(sys, "stderr", io.StringIO()) as errors,
+            ):
+                errors.isatty = lambda: True
+                self.assertEqual(chat_command._may_it(call_), "Yes")
+                self.assertEqual(re.sub("\x1b.*?m", "", errors.getvalue()), shown)
+                self.assertEqual(read.call_count, 2)
 
     def test_stopping(self):
         fake = self.model("One two three")

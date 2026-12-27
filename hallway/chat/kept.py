@@ -46,6 +46,8 @@ class Kept:
     def __init__(self, model: LocalModel, folder: str) -> None:
         self.model = model
         self._folder = folder
+        #: What it has written for us into a folder that we cannot see.
+        self._elsewhere: set[str] = set()
         #: How the last conversation began, and the number of its last request. Without
         #: a number, nobody knows whether others have used the model since.
         self._last: tuple[str, int | None] = ("", None)
@@ -59,7 +61,7 @@ class Kept:
         before, task = self._last
         known = before == beginning and not self._is_asleep()
         known = known and (task is None or self.model.last_task() == task)
-        known = known or self._ask("restore", self._name(beginning))
+        known = known or self._restore(self._name(beginning))
         self._last = (beginning if known else "", None)
         return known
 
@@ -70,18 +72,21 @@ class Kept:
             return False
         self._last = (beginning, None)
         path = os.path.join(self._folder, name)
+        if not os.path.exists(path):
+            self._elsewhere.add(name)
+            return True
         try:
             _shorten(path)
             self._forget_others(name)
         except (OSError, ValueError, struct.error):
-            return True  # it is in another folder, or another format
+            return True  # it has another format
         # In memory there are still the other states, and llama-server would soon
         # throw away all of them except for the first, which is in the middle.
         self._ask("restore", name)
         return True
 
     def note(self, beginning: str) -> None:
-        """The model has just answered a conversation that begins like this."""
+        """The model has just read or answered something that begins like this."""
         self._last = (beginning, self.model.last_task())
 
     def _is_asleep(self) -> bool:
@@ -98,6 +103,13 @@ class Kept:
         about = self.model.about()
         facts = "\n".join(str(about.get(name)) for name in ("name", "context", "build"))
         return hashlib.sha256(f"{facts}\n{beginning}".encode()).hexdigest()[:20] + _ENDING
+
+    def _restore(self, name: str) -> bool:
+        """Bring back what is in a file. llama-server forgets everything if there is none."""
+        path = os.path.join(self._folder, name)
+        if name not in self._elsewhere and not os.path.exists(path):
+            return False
+        return self._ask("restore", name)
 
     def _ask(self, action: str, name: str) -> bool:
         path = f"/slots/0?action={action}"

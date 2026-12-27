@@ -136,9 +136,8 @@ name in the shared folder.
 
 **There is one tool for each verb.** To tick off an entry of a list, a small model without
 a better way writes the whole file again. Gemma 3 4B lost all other entries in 5 of 12 such
-requests. With `add_line` and `change_line`, nothing of that kind has happened, and people
-get what they have asked for much more often: 8 of 12 times with this model, and 10 of 12
-times with Gemma 4 E2B.
+requests, and did only 3 of them right. With `add_line` and `change_line` it does 10 of 12
+right, as does Gemma 4 E2B, and no entries have disappeared.
 
 **A line is found the way people name it.** *dentist* means `- [ ] call the dentist about
 Thursday` if no other line fits, and *I have returned the library books* means `- [ ] return

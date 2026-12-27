@@ -397,6 +397,7 @@ class Forms(unittest.TestCase):
             with self.subTest(text):
                 shown, reading = read(Written().reading(), pieces(text))
                 self.assertEqual((shown, reading.calls), ("", calls))
+                self.assertEqual(reading.is_cut, not calls)
 
     def test_native(self):
         request = Native().request("Hi.", [READ], [], rules="Rules", may_call=True)
@@ -542,7 +543,48 @@ class Agents(AgentCase):
         # What it has said before the call is enough.
         agent = self.agent(self.model("OK. " + call("switch", on=False), ""), switch)
         self.assertEqual(agent.ask("Off!"), "OK. ")
-        self.assertEqual(self.agent(self.model("")).ask("Hi"), "")
+
+    def test_says_nothing_at_all(self):
+        """Small models do that now and then. Nobody notices, unless it happens twice."""
+        fake = self.model("", "Hello")
+        self.assertEqual(self.agent(fake).ask("Hi"), "Hello")
+        self.assertEqual(len(fake.requests), 2)
+        self.assertEqual(fake.requests[0][2], fake.requests[1][2])
+        fake = self.model("")
+        agent = self.agent(fake)
+        with self.assertRaisesRegex(ToolError, "says nothing to that"):
+            agent.ask("Hi")
+        self.assertEqual(len(fake.requests), 2)
+
+    def test_a_call_without_an_end(self):
+        """What it wanted to do became too long. Half of it would be something else."""
+        used = []
+
+        def write(path: str = "x", text: str = "") -> None:
+            used.append((path, text))
+
+        def native(arguments):
+            return [{"tool_calls": [{"index": 0, "function": {"name": "write", **arguments}}]}]
+
+        whole = call("write", path="a", text="b")
+        for tools, answer in (
+            (False, whole[: whole.index("b")]),
+            (False, "I write it down. " + whole[: whole.index("b")]),
+            (True, native({})),
+            (True, native({"arguments": ""})),
+            (True, native({"arguments": '{"path": "a", "text": "'})),
+        ):
+            with self.subTest(str(answer)):
+                fake = self.model(answer, "Fine", tools=tools)
+                fake.finish = "length"
+                with self.assertRaisesRegex(ToolError, "did not finish the call"):
+                    self.agent(fake, write).ask("Go")
+        self.assertEqual(used, [])
+        # The end came just in time.
+        fake = self.model(native({"arguments": '{"path": "a"}'}), "Fine", tools=True)
+        fake.finish = "length"
+        self.assertEqual(self.agent(fake, write).ask("Go"), "Fine")
+        self.assertEqual(used, [("a", "")])
 
     def test_thinking(self):
         """Only if somebody wants it, because it takes long."""

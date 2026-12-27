@@ -611,7 +611,7 @@ class Remembering(ApiCase):
 
     def test_only_once(self):
         self.app_with(home=self.tempdir())
-        self.assertEqual(self.done("Hi"), ["restore", "save"])
+        self.assertEqual(self.done("Hi"), ["save"])
         self.assertEqual(self.done("Something else"), [])
         self.task += 1  # Somebody else has used the model.
         self.assertEqual(self.done("Hi"), ["restore"])
@@ -623,12 +623,12 @@ class Remembering(ApiCase):
         for minute in range(20):
             now = {"role": "system", "content": f"It is 10:{minute:02}."}
             self.assertEqual(self.done(now, "Hi"), [])
-        self.assertEqual(self.done(now, "Hi"), ["restore", "save"])
+        self.assertEqual(self.done(now, "Hi"), ["save"])
         first = {"role": "system", "content": "It is 10:00."}
         self.assertEqual(self.done(first, "Hi"), [])  # which was forgotten since
         tools = [{"type": "function", "function": {"name": "wave"}}]
         self.assertEqual(self.done("Hi", tools=tools), [])
-        self.assertEqual(self.done("Hi", tools=tools), ["restore", "save"])
+        self.assertEqual(self.done("Hi", tools=tools), ["save"])
 
     def test_without_a_home(self):
         self.app_with(home=None)

@@ -155,16 +155,27 @@ def _connected(options: argparse.Namespace, home: Home, calls: dict[str, Any]) -
 
 
 def _may_it(call: Call) -> str:
-    print(styled(f"May I do this?  {call}", "bold", sys.stderr), file=sys.stderr)
+    if not sys.stderr.isatty() or not _fits(_called(call)):
+        # The line above does not show all of it, and this is the time to know.
+        print(styled(str(call), "bold", sys.stderr), file=sys.stderr)
     choices = {"y": YES, "yes": YES, "n": NO, "no": NO, "a": ALWAYS, "always": ALWAYS}
     try:
         while True:
-            answer = choices.get(_read("[y]es, [n]o, [a]lways: ").lower())
+            answer = choices.get(_read("May I do this? [y]es, [n]o, [a]lways: ").lower())
             if answer is not None:
                 return answer
     except (EOFError, KeyboardInterrupt):
         print(file=sys.stderr)
         return NO
+
+
+def _called(call: Call | None) -> str:
+    return f"→ {call}"
+
+
+def _fits(line: str) -> bool:
+    """Whether a line of the terminal has room for it."""
+    return len(line) < width()
 
 
 class _Dialog:
@@ -261,7 +272,7 @@ class _Display:
             self._thoughts += step.text
             self._status(f"thinking, {len(self._thoughts.split())} words so far")
         elif step.kind == CALL:
-            self._line(f"→ {step.call}")
+            self._line(_called(step.call))
         elif step.kind == PROGRESS:
             amount = f"{step.done:g} of {step.total:g} " if step.total else ""
             self._status(f"{amount}{step.text}" or f"{step.done:g}")
@@ -281,8 +292,7 @@ class _Display:
         self._clear()
         self._flow.pause()
         text = " ".join(text.split("\n"))
-        room = width() - 1
-        text = text if len(text) <= room else f"{text[: room - 1]}…"
+        text = text if _fits(text) else f"{text[: width() - 2]}…"
         print(styled(text, style, sys.stderr), file=sys.stderr, flush=True)
 
     def _status(self, text: str) -> None:

@@ -123,6 +123,9 @@ class Reading:
         self.read = self.written = 0
         #: Whether the rest of what the model writes does not matter.
         self.is_complete = False
+        #: Whether it has begun a call that nobody can read, mostly because the answer
+        #: became too long. To carry it out with half of its arguments would be wrong.
+        self.is_cut = False
 
     def take(self, event: dict[str, Any]) -> str:
         """Take in one piece of the answer. Returns the text that is new."""
@@ -220,8 +223,11 @@ class _NativeReading(Reading):
 
     def finish(self) -> str:
         for _, (id, name, text) in sorted(self._parts.items()):
-            arguments = _parsed(text) if text.strip() else {}
-            self.calls.append(Call(name, arguments if isinstance(arguments, dict) else {}, id))
+            arguments = _parsed(text) if text.strip() or self.reason == "length" else {}
+            if isinstance(arguments, dict):
+                self.calls.append(Call(name, arguments, id))
+            else:
+                self.is_cut = True
         self._parts = {}
         return ""
 
@@ -483,6 +489,8 @@ class _WrittenReading(Reading):
             call = Call(value["name"], arguments if isinstance(arguments, dict) else {})
             self.calls.append(call)
             self.reason = "tool_calls"
+        else:
+            self.is_cut = True
         return ""
 
 

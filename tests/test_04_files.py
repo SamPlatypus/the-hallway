@@ -585,6 +585,14 @@ class Lines(unittest.TestCase):
         ):  # fmt: skip
             with self.subTest(line, new=new):
                 self.changes(self.TODO, line, new, (old, wanted))
+        # If only a word or a number is different, only that changes.
+        self.changes(self.TODO, "present is for Mia", "present is for Tom", ("Mia", "Tom"))
+        for line, new in (
+            ("The front tyres need 2.4 bar", "The front tyres need 2.5 bar"),
+            ("tyres need 2.4 bar front", "tyres need 2.5 bar front."),
+        ):
+            with self.subTest(line):
+                self.changes(self.CAR, line, new, ("2.4", "2.5"))
         for line in ("I have bought a present", "the books about Thursday and Mia"):
             with self.subTest(line), self.assertRaises(NotFound):
                 change(self.TODO, line, "x", "a.md")

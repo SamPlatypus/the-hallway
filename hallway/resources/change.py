@@ -27,6 +27,8 @@ _TICK = re.compile(r"[xX✓✔✅]")
 _BETWEEN_ITEMS = re.compile(r"([ \t]*[,;][ \t]*)")
 _BETWEEN_SENTENCES = re.compile(r"((?<=[.!?])[ \t]+)")
 _WORD = re.compile(r"\w+")
+#: Words, and values such as 2.4 or 10:30.
+_VALUE = re.compile(r"\w+(?:[.,:/-]\w+)*")
 #: From here on in Unicode there are writing systems without spaces between words.
 _NO_SPACES = "\u0e00"
 #: How many of the words have to be the same to mean the same line.
@@ -38,6 +40,8 @@ _MAX_ENDING = 3
 _MIN_STEM = 4
 #: How much of the rest a new text repeats if it is meant to replace the rest as well.
 _MOST = 0.6
+#: How much two texts have in common if one is a correction of the other.
+_ALMOST = 0.6
 _SHOWN = 160
 _MAX_HINTS = 8
 
@@ -271,6 +275,8 @@ def _in_place(unit: str, wanted: str, new: str) -> str:
     if not found and _bare(new) == _bare(bare):
         # Not quite what stands there, but it stays the same. So this is about the box.
         return new[: _end_of_mark(new)] + unit
+    if not found:
+        return _with_difference(unit, bare, new)
     if len(found) != 1 or "\n" in new:
         return new
     start, end = found[0]
@@ -289,6 +295,31 @@ def _in_place(unit: str, wanted: str, new: str) -> str:
     if after[:1] in tuple(".,;:!?"):
         body = body.rstrip(".,;:!?")
     return mark + before + body + after
+
+
+def _with_difference(unit: str, quoted: str, new: str) -> str:
+    """Change what is different between a line as the model remembers it and the new one.
+
+    "The front tyres need 2.4 bar" stands for "The tyres need 2.4 bar in front and
+    2.6 behind". If it shall be 2.5 bar, only that number changes.
+    """
+    from difflib import SequenceMatcher  # it takes a while to load
+
+    mark, body = new[: _end_of_mark(new)], new[_end_of_mark(new) :]
+    before, after = list(_VALUE.finditer(quoted)), list(_VALUE.finditer(body))
+    matcher = SequenceMatcher(
+        None, [fold(word[0]) for word in before], [fold(word[0]) for word in after], autojunk=False
+    )
+    different = [part for part in matcher.get_opcodes() if part[0] != "equal"]
+    if len(different) != 1 or different[0][0] != "replace" or matcher.ratio() < _ALMOST:
+        return new
+    _, first, last, start, end = different[0]
+    words = r"\s+".join(re.escape(word[0]) for word in before[first:last])
+    found = _spans(words, unit)
+    if len(found) != 1:
+        return new
+    instead = body[after[start].start() : after[end - 1].end()]
+    return mark + unit[: found[0][0]] + instead + unit[found[0][1] :]
 
 
 def _spans(words: str, text: str) -> list[tuple[int, int]]:
