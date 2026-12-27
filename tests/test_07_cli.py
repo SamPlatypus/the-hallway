@@ -322,9 +322,11 @@ class Questions(ChatCase):
 
     def test_nobody_can_be_asked(self):
         """What changes something has to be allowed before."""
-        fake = self.model(call("lamp", on=True), "I may not.")
-        self.succeed("chat", "Light!", "--model", fake.url)
-        self.assertIn("hallway config chat.allow lamp", fake.asked()[-1])
+        fake = self.model(call("lamp", on=True), "I have done it.")
+        self.assertEqual(
+            self.succeed("chat", "Light!", "--model", fake.url),
+            "This has to be allowed first, with: hallway config chat.allow lamp\n",
+        )
         self.succeed("config", "chat.allow", "lamp")
         fake.answers = [call("lamp", on=True), "Done."]
         self.succeed("chat", "Light!", "--model", fake.url)

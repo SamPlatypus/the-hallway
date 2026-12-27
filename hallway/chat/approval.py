@@ -60,7 +60,7 @@ class ChatSettings:
     def how_to_allow(self, name: str) -> str:
         """What to tell a user who cannot be asked."""
         names = ",".join([*(() if isinstance(self.allow, bool) else self.allow), name])
-        return f"The user has to allow this first, with: hallway config chat.allow {names}"
+        return f"This has to be allowed first, with: hallway config chat.allow {names}"
 
     def always(self, name: str) -> None:
         """Do not ask for this tool any more."""
@@ -131,4 +131,4 @@ class Approval:
             )
         except ToolError:
             return how
-        return answer or "The user has not answered. Nothing was done."
+        return answer or "Nobody has answered the notification about it, so nothing was done."

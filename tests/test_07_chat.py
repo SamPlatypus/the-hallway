@@ -279,6 +279,30 @@ class Forms(unittest.TestCase):
             ["OK.\n\nHow can I help?", "Rules"],
         )
 
+    def test_hints(self):
+        """What the user might say about a result, right behind it."""
+        messages = [
+            {"role": "user", "content": "Go"},
+            {"role": "assistant", "content": "", "tool_calls": [Call("now", {}, "a").to_dict()]},
+            {"role": "tool", "content": "No", "tool_call_id": "a", "hint": "One."},
+            {"role": "tool", "content": "Yes", "tool_call_id": "b"},
+            {"role": "tool", "content": "No", "tool_call_id": "c", "hint": "Three."},
+        ]
+        more = [{"role": "assistant", "content": "Well."}, {"role": "user", "content": "Next"}]
+        turns = Written().request("Hi.", [NOW], [*messages, *more])["messages"]
+        results = "\n\n".join(f"```tool_output\n{text}\n```" for text in ("No", "Yes", "No"))
+        self.assertEqual(turns[-3]["content"], f"{results}\n\nOne.\nThree.")
+        self.assertEqual([turn["content"] for turn in turns[-2:]], ["Well.", "Next"])
+        for form_, wanted in (
+            (Native(), ["No", "Yes", "No", "One.\nThree."]),
+            (Native(strict=True), ["No\n\nOne.", "Yes", "No\n\nThree."]),
+        ):
+            with self.subTest(wanted):
+                turns = form_.request("Hi.", [NOW], messages)["messages"]
+                self.assertEqual([turn["content"] for turn in turns[3:]], wanted)
+                self.assertNotIn("hint", json.dumps(turns))
+                self.assertEqual(turns[3]["tool_call_id"], "a")
+
     def test_written_images(self):
         image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
         messages = [
@@ -315,6 +339,8 @@ class Forms(unittest.TestCase):
             "Hello",
             'Write {"name": 1}',
             "```python\nx\n```",
+            '```json\n{"name": 1}\n```',
+            "```json",
             "a `",
             "```too",
             "What to",
@@ -336,6 +362,9 @@ class Forms(unittest.TestCase):
         for text, before in (
             (f"tool_call\n{bare}", ""),
             (f"Well.\ntool_call\n{bare}\n```", "Well."),
+            # Or it is a block of another kind.
+            (f"```json\n{bare}\n```", ""),
+            (f"```\n{bare}\n```", ""),
         ):
             for cuts in ((), (3,), range(1, len(text))):
                 with self.subTest(text, cuts=cuts):
@@ -344,12 +373,14 @@ class Forms(unittest.TestCase):
                     self.assertEqual(reading.calls, [Call("now", {})])
                     self.assertFalse(reading.is_complete)
         # After an answer it is not a call but a bad habit.
-        reading = Written().reading()
-        shown = reading.take(pieces(f"Buenos días.\n{bare}")[0])
-        self.assertTrue(reading.is_complete)
-        shown += reading.finish()
-        self.assertEqual((shown.strip(), reading.text), ("Buenos días.", "Buenos días."))
-        self.assertEqual((reading.calls, reading.reason), ([], "stop"))
+        for text in (f"Buenos días.\n{bare}", f"Buenos días.\n```json\n{bare}\n```"):
+            with self.subTest(text):
+                reading = Written().reading()
+                shown = "".join(reading.take(piece) for piece in pieces(text, 5, 15, 17, 24, 27))
+                self.assertTrue(reading.is_complete)
+                shown += reading.finish()
+                self.assertEqual((shown.strip(), reading.text), ("Buenos días.", "Buenos días."))
+                self.assertEqual((reading.calls, reading.reason), ([], "stop"))
 
     def test_read_damaged_calls(self):
         """A server without grammars lets a model write anything."""
@@ -674,6 +705,53 @@ class Agents(AgentCase):
         results = [s for s in steps if s.kind == "result"]
         self.assertEqual([s.failed for s in results], [True, True])
         self.assertEqual(results[0].text, "The lamp is broken")
+        # Small models overlook that, so the user seems to say it as well.
+        self.assertRegex(
+            fake.asked()[1], r"(?s)The lamp is broken\n```\n\nfail has failed\. .* another tool"
+        )
+
+    def test_gives_up(self):
+        """If the model may not use a tool any more, nobody tells it to try one."""
+
+        def fail(x: int = 0) -> str:
+            raise ToolError("The lamp is broken")
+
+        for answers, options in (
+            ((call("fail"), call("fail"), "Sorry"), {}),
+            ((call("fail"), call("fail", x=1), "Sorry"), {"max_rounds": 2}),
+        ):
+            with self.subTest(options):
+                fake = self.model(*answers)
+                agent = self.agent(fake, fail, **options)
+                self.assertEqual(agent.ask("Light"), "Sorry")
+                self.assertTrue(
+                    fake.asked()[-1].endswith(
+                        "\n\nfail has failed. Tell me in one sentence that it did not work, and why."
+                    )
+                )
+                # It is the same in the next question, or the model would read everything again.
+                agent.ask("And now?")
+                turns = [body["messages"] for _, _, body in fake.requests[-2:]]
+                self.assertEqual(turns[0], turns[1][: len(turns[0])])
+
+    def test_a_strict_template(self):
+        """Some templates insist on an answer behind every result."""
+
+        def fail() -> str:
+            raise ToolError("The lamp is broken")
+
+        fake = self.model(call("fail"), "Sorry", tools=True)
+        fake.pages["/props"][1]["chat_template"] = "Conversation roles must alternate user/"
+        agent = self.agent(fake, fail)
+        messages = [
+            {"role": "user", "content": "Light"},
+            {"role": "assistant", "content": "", "tool_calls": [Call("fail", {}, "a").to_dict()]},
+            {"role": "tool", "content": "Broken", "tool_call_id": "a", "hint": "It has failed."},
+        ]
+        for _ in agent.run(messages):
+            pass
+        last = fake.requests[-1][2]["messages"][-1]
+        self.assertEqual((last["role"], last["content"]), ("tool", "Broken\n\nIt has failed."))
 
     def test_confirm(self):
         done = []
@@ -706,6 +784,33 @@ class Agents(AgentCase):
                 ("Only on Sundays.", True),
             ],
         )
+
+    def test_the_user_says_no(self):
+        def change() -> str:
+            return "changed"
+
+        fake = self.model(call("change"), "Then not.")
+        agent = self.agent(fake, change, confirm=lambda call, tool: False)
+        self.assertEqual(agent.ask("Go"), "Then not.")
+        self.assertRegex(fake.asked()[-1], "Nothing was done.\n```\n\nNo, I do not want that.")
+
+    def test_nobody_can_be_asked(self):
+        """The user hears why. Small models would say that they have done it."""
+
+        def change(what: str) -> str:
+            return "changed"
+
+        fake = self.model("I do it." + call("change", what="a"), "Done!")
+        agent = self.agent(fake, change, confirm=lambda call, tool: "Not on Sundays.")
+        steps, messages = self.run_steps(agent, "Go")
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(
+            "".join(step.text for step in steps if step.kind == "text"),
+            "I do it.\n\nNot on Sundays.",
+        )
+        self.assertEqual((steps[-1].kind, steps[-1].text), ("end", "stop"))
+        self.assertEqual(messages[-1], {"role": "assistant", "content": "Not on Sundays."})
+        self.assertNotIn("hint", messages[-2])
 
     def test_only_some_tools(self):
         def one() -> str:

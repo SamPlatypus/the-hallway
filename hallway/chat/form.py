@@ -9,6 +9,7 @@ explains how. That is what :class:`Written` does, with nothing but messages.
 from __future__ import annotations
 
 import json
+import re
 
 from ..kit.content import clean
 from .grammar import Rules, literal
@@ -29,8 +30,10 @@ CALL, RESULT, END = "```tool_call\n", "```tool_output\n", "\n```"
 _START = "```tool"
 #: Next to a picture, Gemma 3 leaves out the signs in front of it.
 _NAKED = CALL.lstrip("`")
-#: What a call begins with if a model forgets the line before.
+#: What a call begins with if a model forgets the line before, or writes another one.
 _BARE = '{"name": "'
+_BLOCK = re.compile(r"```[a-z]*\s*$")
+_BARE_CALL = re.compile(r"(?:```[a-z]*\s*)?" + re.escape(_BARE))
 _HOW = """To use a tool, write nothing but the call, like this:
 ```tool_call
 {"name": "calculate", "arguments": {"expression": "2 + 3"}}
@@ -149,7 +152,13 @@ class Reading:
 
 
 class Native:
-    """For models whose chat template knows tools."""
+    """For models whose chat template knows tools.
+
+    With a ``strict`` template, an answer has to follow the result of a tool.
+    """
+
+    def __init__(self, *, strict: bool = False) -> None:
+        self._strict = strict
 
     def request(
         self,
@@ -164,9 +173,11 @@ class Native:
         """What to send to the model.
 
         ``opening`` is always the same, ``situation`` differs from one
-        conversation to the next, and ``rules`` are about the tools.
+        conversation to the next, and ``rules`` are about the tools. The ``hint``
+        of a result is something that the user might say about it.
         """
         parts = [opening, rules] if tools else [opening]
+        messages = _with_hints(messages, inside=self._strict)
         cleaned = [{**each, "content": _clean(each.get("content"))} for each in messages]
         noted = _with_note(cleaned, situation)
         found: dict[str, Any] = {"messages": [*_opening(parts), *noted]}
@@ -234,6 +245,7 @@ class Written:
         may_call: bool = True,
     ) -> dict[str, Any]:
         """What to send to the model. See :meth:`Native.request`."""
+        messages = _with_hints(messages)
         if not tools:
             return {"messages": [*_opening([opening]), *_plain(_with_note(messages, situation))]}
         # The rules come twice. If they only stand next to the tools, small models
@@ -327,6 +339,27 @@ def _opening(parts: Iterable[str]) -> list[Message]:
     return [{"role": "system", "content": clean(text)}] if text else []
 
 
+def _with_hints(messages: Iterable[Message], *, inside: bool = False) -> Iterator[Message]:
+    """Let the user say something about the results of tools.
+
+    With ``inside`` it stands at the end of the result, which has less effect.
+    """
+    hints: list[str] = []
+    for message in messages:
+        if hints and message["role"] != "tool":
+            yield {"role": "user", "content": "\n".join(hints)}
+            hints = []
+        hint = message.get("hint")
+        rest = {key: value for key, value in message.items() if key != "hint"}
+        if hint and inside:
+            rest["content"] = _join(message.get("content") or "", hint)
+        elif hint:
+            hints.append(hint)
+        yield rest
+    if hints:
+        yield {"role": "user", "content": "\n".join(hints)}
+
+
 def _with_note(messages: Iterable[Message], note: str) -> Iterator[Message]:
     """Put a text in front of the first question."""
     note = clean(note)
@@ -405,24 +438,29 @@ class _WrittenReading(Reading):
 
     def _take(self, delta: dict[str, Any]) -> str:
         self._all += delta.get("content") or ""
-        at = self._first(_START, _NAKED, _BARE)
+        at, bare = self._begin()
         if at >= 0:
             # After an answer, a call without its first line is an afterthought.
-            self.is_complete = self._all.startswith(_BARE, at) and bool(self._all[:at].strip())
+            self.is_complete = bare and bool(self._all[:at].strip())
             return self._show(at)
         # The end may be the beginning of a call. Then wait and see.
-        end = len(self._all)
         held = [
             size
             for start in (_START, _NAKED, _BARE)
             for size in range(1, len(start))
             if self._all.endswith(start[:size])
         ]
-        return self._show(end - max(held, default=0))
+        end = len(self._all) - max(held, default=0)
+        block = _BLOCK.search(self._all, 0, end)
+        return self._show(block.start() if block else end)
 
-    def _first(self, *starts: str) -> int:
-        """Where the first of these begins, or -1."""
-        return min((at for start in starts if (at := self._all.find(start)) >= 0), default=-1)
+    def _begin(self) -> tuple[int, bool]:
+        """Where a call begins, or -1, and whether its first line is missing."""
+        found = [(at, False) for start in (_START, _NAKED) if (at := self._all.find(start)) >= 0]
+        bare = _BARE_CALL.search(self._all)
+        if bare:
+            found.append((bare.start(), True))
+        return min(found, default=(-1, False))
 
     def _show(self, end: int) -> str:
         new = self._all[self._shown : end]
@@ -435,11 +473,11 @@ class _WrittenReading(Reading):
             self.text = self.text.rstrip()
             self.reason = "stop"
             return ""
-        at = self._first(_START, _NAKED)
-        if at < 0 and not self._all.lstrip().startswith(_BARE):
+        at, _ = self._begin()
+        if at < 0:
             return self._show(len(self._all))
-        self.text = self._all[: max(at, 0)].strip()
-        value = _first_object(self._all[max(at, 0) :])
+        self.text = self._all[:at].strip()
+        value = _first_object(self._all[at:])
         if isinstance(value, dict) and isinstance(value.get("name"), str):
             arguments = value.get("arguments", value.get("parameters"))
             call = Call(value["name"], arguments if isinstance(arguments, dict) else {})

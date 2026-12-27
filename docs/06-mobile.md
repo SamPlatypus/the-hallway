@@ -346,7 +346,7 @@ with background.client(place.path) as client:
     letter = client.call_tool("read_file", {"path": "letters/ada.txt"})
     assert letter["content"][0]["text"] == "Dear Ada"
 facts = background.status(place.path)
-assert facts["offers"]["tools"] == 6
+assert facts["offers"]["tools"] == 8
 background.stop(place.path)
 ```
 

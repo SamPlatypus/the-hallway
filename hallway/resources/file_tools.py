@@ -12,7 +12,6 @@ import os
 import re
 import threading
 import time
-from typing import Literal
 
 from ..device.paths import expand_path, is_from_app, is_place
 from ..errors import ConfigError, NotFound, ToolError
@@ -79,11 +78,16 @@ class Files:
                 if inside is not None:
                     return folder, inside
             text = text.replace(":", "/", 1) if is_place(text) else path
+        is_elsewhere = os.path.isabs(text) and text.count("/") > 1
         text = os.path.normpath(text).lstrip("/") or "."
         name, _, rest = text.partition("/")
         for folder in self.folders:
             if folder.name.lower() == name.lower():
                 return folder, rest
+        if is_elsewhere and not any(
+            os.path.exists(os.path.join(f.path, name)) for f in self.folders
+        ):
+            raise NotFound(f"/{name} is not shared. The path must begin with {self._names(' or ')}")
         there = [f for f in self.folders if os.path.exists(os.path.join(f.path, text))]
         if len(there) == 1 or len(self.folders) == 1:
             return (there or self.folders)[0], "" if text == "." else text
@@ -173,14 +177,15 @@ class Files:
         ]
         writable = ", ".join(folder.name for folder in self.folders if folder.write)
         if writable:
-            found.append(
-                FunctionTool(
-                    self.write_file,
-                    description=f"Writes a text file. Possible in: {writable}.",
-                    destructive=True,
-                    open_world=False,
-                )
+            writing: dict[str, Any] = {"destructive": True, "open_world": False}
+            # Without the second sentence, "Write an email" ends in a file.
+            about = (
+                "Saves a new text file, or replaces a whole one. Only for what the user wants to "
+                f"keep in a file. Possible in: {writable}."
             )
+            found.append(FunctionTool(self.write_file, description=about, **writing))
+            found.append(FunctionTool(self.add_line, **writing))
+            found.append(FunctionTool(self.change_line, **writing))
         return found
 
     def list_files(self, ctx: Context, folder: str = "", newest_first: bool = False) -> str | Image:
@@ -251,57 +256,101 @@ class Files:
             text += f"\n[There is more. Continue with start={part.following}.]"
         return text
 
-    def write_file(
-        self, path: str, text: str, mode: Literal["new", "append", "replace"] = "new"
-    ) -> str:
+    def write_file(self, path: str, text: str, replace: bool = False) -> str:
         """
         Args:
             path: Such as notes/shopping.txt
-            text: What to write
-            mode: "append" adds to the end of a file, "replace" deletes its old text
+            text: The whole text
+            replace: Delete the old text of a file that exists already
         """
-        with self._writing:  # two calls at once must not lose what the other one adds
-            return self._write_file(path, text, mode)
+        with self._writing:
+            folder, full = self._place(path)
+            label = folder.label(full)
+            if not os.path.exists(full):
+                return _create(full, text, label)
+            if not replace:
+                raise ToolError(
+                    f"{label} exists already. Use add_line to add something to it, change_line to "
+                    'change something, or "replace" to delete its old text.'
+                )
+            data, _ = self._text_of(folder, full)
+            kept = self._keep_old(full, data)
+            write_text(full, text, label)
+            note = f" The old text was kept in {kept}." if kept else ""
+            return f"Replaced the text of {label}.{note}"
 
-    def _write_file(self, path: str, text: str, mode: str) -> str:
-        folder, inside = self.find(path)
+    def add_line(self, path: str, text: str) -> str:
+        """Adds one or more lines at the end of a text file, such as an entry of a list.
+
+        Args:
+            path: Such as notes/shopping.txt
+            text: What to add
+        """
+        from .change import add
+
+        with self._writing:  # two calls at once must not lose what the other one adds
+            folder, full = self._place(path, any_ending=True)
+            label = folder.label(full)
+            if not os.path.exists(full):
+                return _create(full, text, label)
+            data, old = self._text_of(folder, full)
+            changed, story = add(old, text, label)
+            if not changed.startswith(old.rstrip()):
+                self._keep_old(full, data)
+            write_text(full, changed, label)
+            return story
+
+    def change_line(self, path: str, line: str, new: str) -> str:
+        """Changes, ticks off or deletes one entry of a list, or one line of a text file.
+
+        Args:
+            path: Such as notes/shopping.txt
+            line: The line that shall be changed, or some words of it
+            new: The whole line afterwards. "" deletes it
+        """
+        from .change import change
+
+        with self._writing:
+            folder, inside = self._find_file(path)
+            self._must_be_writable(folder)
+            full = folder.locate(inside)
+            data, text = self._text_of(folder, full)
+            changed, story = change(text, line, new, folder.label(full))
+            self._keep_old(full, data)
+            write_text(full, changed, folder.label(full))
+            return story
+
+    def _must_be_writable(self, folder: SharedFolder) -> None:
         if not folder.write:
             writable = " or ".join(other.name for other in self.folders if other.write)
             raise ToolError(f"{folder.name} may only be read. Writing is possible in {writable}.")
-        if not inside:
-            raise ToolError(f"The path needs the name of a file, such as {folder.name}/new.txt")
-        # What was found may be a link that leads somewhere else.
-        existing = self._existing(folder.locate(inside), mode == "append")
-        full = folder.locate(folder.relative(existing))
+
+    def _text_of(self, folder: SharedFolder, full: str) -> tuple[bytes, str]:
+        """What stands in a file that will be changed."""
         label = folder.label(full)
-        if os.path.isdir(full):
-            raise ToolError(f"{label} is a folder. Add the name of a file.")
-        if not os.path.exists(full):
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            write_text(full, text, label)
-            return f"Created {label} with {_lines(text)}."
-        if mode == "new":
-            raise ToolError(
-                f'{label} exists already. Use mode "append" to add to it, or "replace" to delete '
-                "its old text."
-            )
         file, status = folder.open(folder.relative(full))
         with file:
             if status.st_size > folder.max_bytes:
                 raise ToolError(f"{label} is too large to be changed here.")
             data = file.read(folder.max_bytes)
         kind = mime.by_name(full)
-        old = mime.decode(data) if kind is None or mime.is_text(kind) else None
-        if old is None:
+        text = mime.decode(data) if kind is None or mime.is_text(kind) else None
+        if text is None:
             raise ToolError(f"{label} is not a text, so it must not be changed here.")
-        if mode == "append":
-            between = "" if old.endswith("\n") or not old else "\n"
-            write_text(full, old + between + text, label)
-            return f"Added {_lines(text)} to {label}."
-        kept = self._keep_old(full, data)
-        write_text(full, text, label)
-        note = f" The old text was kept in {kept}." if kept else ""
-        return f"Replaced the text of {label}.{note}"
+        return data, text
+
+    def _place(self, path: str, *, any_ending: bool = False) -> tuple[SharedFolder, str]:
+        """Where to write. Nothing has to be there yet."""
+        folder, inside = self.find(path)
+        self._must_be_writable(folder)
+        if not inside:
+            raise ToolError(f"The path needs the name of a file, such as {folder.name}/new.txt")
+        # What was found may be a link that leads somewhere else.
+        existing = self._existing(folder.locate(inside), any_ending)
+        full = folder.locate(folder.relative(existing))
+        if os.path.isdir(full):
+            raise ToolError(f"{folder.label(full)} is a folder. Add the name of a file.")
+        return folder, full
 
     def _existing(self, full: str, must_exist: bool) -> str:
         """The file that a model means if it leaves out the ending.
@@ -385,6 +434,13 @@ def _words(name: str) -> list[str]:
     return [word for word in re.split(r"[\W_]+", stem) if len(word) > 2 and word != "the"]
 
 
+def _create(full: str, text: str, label: str) -> str:
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    write_text(full, text, label)
+    count = text.count("\n") + (not text.endswith("\n")) if text else 0
+    return f"Created {label} with {count} line{'' if count == 1 else 's'}."
+
+
 def write_text(full: str, text: str, label: str) -> None:
     """Write a file so that it always has either the old or the new content."""
     data = text.encode("utf-8", "replace")
@@ -411,8 +467,3 @@ def _write(path: str, data: bytes) -> None:
         file.write(data)
         file.flush()
         os.fsync(file.fileno())
-
-
-def _lines(text: str) -> str:
-    count = text.count("\n") + (not text.endswith("\n")) if text else 0
-    return "1 line" if count == 1 else f"{count} lines"

@@ -17,6 +17,7 @@ from hallway.protocol import jsonrpc
 from hallway.protocol.uri import from_path
 from hallway.registry.registry import make_cursor
 from hallway.resources import files
+from hallway.resources.change import add, change
 from hallway.resources.files import SharedFolder
 from hallway.resources.search import split
 
@@ -167,7 +168,7 @@ class AsResources(FilesCase):
             ("notes/leak.txt", "is not in the folder notes"),
             ("notes/.git/config", "is hidden"),
             ("/etc/passwd", "is not in the folder notes"),  # there is a link to /etc
-            ("/usr/x", "There is no usr/x. The path must begin with"),
+            ("/usr/x", "/usr is not shared. The path must begin with"),
         ):
             with self.subTest(name), self.assertRaisesRegex(RpcError, problem):
                 read(name)
@@ -236,7 +237,8 @@ class WithTools(FilesCase):
 
     def test_what_models_are_told(self):
         found = {tool["name"]: tool for tool in self.client_.list_tools()}
-        self.assertEqual(set(found), {"list_files", "read_file", "search_files", "write_file"})
+        writing = {"write_file", "add_line", "change_line"}
+        self.assertEqual(set(found), {"list_files", "read_file", "search_files", *writing})
         self.assertIn("Folders: notes, work.", found["list_files"]["description"])
         self.assertIn("Possible in: notes.", found["write_file"]["description"])
         self.assertTrue(found["read_file"]["annotations"]["readOnlyHint"])
@@ -409,36 +411,35 @@ class WithTools(FilesCase):
             self.call("write_file", path="notes/new", text="one\ntwo"),
             "Created notes/new.txt with 2 lines.",
         )
-        self.assertIn("exists already", self.call("write_file", path="notes/new", text="x"))
+        self.assertIn("Use add_line to add", self.call("write_file", path="notes/new", text="x"))
         self.assertEqual(self.content("notes/new.txt"), b"one\ntwo")
         self.assertEqual(
-            self.call("write_file", path="notes/new", text="three\n", mode="append"),
-            "Added 1 line to notes/new.txt.",
+            self.call("add_line", path="notes/new", text="three\n"),
+            'Added "three" to notes/new.txt.',
         )
         self.assertEqual(self.content("notes/new.txt"), b"one\ntwo\nthree\n")
-        text = self.call("write_file", path="notes/new.txt", text="four", mode="replace")
+        text = self.call("write_file", path="notes/new.txt", text="four", replace=True)
         kept = text.partition("kept in ")[2].rstrip(".")
         with open(kept, encoding="utf-8") as file:
             self.assertEqual(file.read(), "one\ntwo\nthree\n")
         self.assertEqual(self.content("notes/new.txt"), b"four")
         # The ending was a guess of the model. A new file may have any.
         self.assertEqual(
-            self.call("write_file", path="notes/new.md", text="four\n", mode="append"),
-            "Added 1 line to notes/new.txt.",
+            self.call("add_line", path="notes/new.md", text="four"),
+            'Added "four" to notes/new.txt.',
         )
         self.assertEqual(
             self.call("write_file", path="notes/new.md", text="x"),
             "Created notes/new.md with 1 line.",
         )
         self.assertEqual(self.content("notes/new.txt"), b"four\nfour\n")
-        self.call("write_file", path="notes/deep/er/x.md", text="ä")
+        self.call("add_line", path="notes/deep/er/x.md", text="ä")
         self.assertEqual(self.content("notes/deep/er/x.md"), "ä".encode())
         self.assertEqual([n for n in os.listdir(self.notes) if n.endswith(".new")], [])
 
     def test_several_at_once(self):
         def add(number):
-            files_ = self.app.share._files
-            files_.write_file("notes/log.txt", f"{number}\n", "append")
+            self.app.share._files.add_line("notes/log.txt", str(number))
 
         self.call("write_file", path="notes/log.txt", text="")
         for finish in [in_thread(add, number) for number in range(20)]:
@@ -446,7 +447,7 @@ class WithTools(FilesCase):
         lines = self.content("notes/log.txt").decode().split()
         self.assertEqual(sorted(map(int, lines)), list(range(20)))
         kept = [
-            self.call("write_file", path="notes/log.txt", text=text, mode="replace")
+            self.call("write_file", path="notes/log.txt", text=text, replace=True)
             for text in ("a", "b", "c")
         ]
         paths = {text.partition("kept in ")[2].rstrip(".") for text in kept}
@@ -456,7 +457,7 @@ class WithTools(FilesCase):
         path = os.path.join(self.notes, "backup.sh")
         self.write("notes/backup.sh", "echo 1\n")
         os.chmod(path, 0o750)
-        self.call("write_file", path="notes/backup.sh", text="echo 2\n", mode="append")
+        self.call("add_line", path="notes/backup.sh", text="echo 2\n")
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o750)
         self.assertEqual(self.content("notes/backup.sh"), b"echo 1\necho 2\n")
 
@@ -467,18 +468,42 @@ class WithTools(FilesCase):
             "notes/lists": "is a folder",
             "notes/.bashrc": "is hidden",
             "notes/../x.txt": "There is no x.txt",
-            "/etc/x": "There is no etc/x",
+            "/etc/x": "/etc is not shared. The path must begin with notes or work",
         }.items():
             with self.subTest(path):
-                self.assertIn(message, self.call("write_file", path=path, text="x"))
-        for mode in ("append", "replace"):
-            found = self.call("write_file", path="notes/photo.png", text="x", mode=mode)
+                for tool in ("write_file", "add_line"):
+                    self.assertIn(message, self.call(tool, path=path, text="x"))
+        for tool, more in (("write_file", {"replace": True}), ("add_line", {})):
+            found = self.call(tool, path="notes/photo.png", text="x", **more)
             self.assertIn("is not a text", found)
         self.assertEqual(self.content("notes/photo.png"), b"\x89PNG\0")
         # A file with the same name in another folder is not the one that was meant.
         self.write("notes/lists/todo.txt", "keep")
-        self.call("write_file", path="notes/todo.txt", text="x", mode="replace")
+        self.call("write_file", path="notes/todo.txt", text="x", replace=True)
         self.assertEqual(self.content("notes/lists/todo.txt"), b"keep")
+
+    def test_one_line(self):
+        """Everything else in the file stays as it is."""
+        self.write("notes/list.md", "# Shop\r\n- [ ] milk\r\n- [ ] bread\r\n")
+        self.assertEqual(
+            self.call("change_line", path="list", line="milk", new="[x] milk"),
+            'In notes/list.md, "- [ ] milk" is now "- [x] milk".',
+        )
+        self.assertEqual(self.content("notes/list.md"), b"# Shop\r\n- [x] milk\r\n- [ ] bread\r\n")
+        kept = os.path.join(self.base, "home", "data", "_app", "replaced files")
+        with open(os.path.join(kept, os.listdir(kept)[0]), "rb") as file:
+            self.assertEqual(file.read(), b"# Shop\r\n- [ ] milk\r\n- [ ] bread\r\n")
+        self.call("change_line", path="notes/list.md", line="bread", new="")
+        self.assertEqual(self.content("notes/list.md"), b"# Shop\r\n- [x] milk\r\n")
+        for path, line, problem in (
+            ("notes/list.md", "eggs", 'There is no line "eggs" in notes/list.md. Use one of'),
+            ("notes/nothing.md", "eggs", "There is no notes/nothing.md"),
+            ("notes/photo.png", "eggs", "is not a text"),
+            ("work/todo.txt", "dentist", "work may only be read. Writing is possible in notes"),
+        ):
+            with self.subTest(path, line=line):
+                self.assertIn(problem, self.call("change_line", path=path, line=line, new="x"))
+        self.assertEqual(self.content("notes/list.md"), b"# Shop\r\n- [x] milk\r\n")
 
     def test_without_a_temporary_file(self):
         real = os.replace
@@ -498,8 +523,328 @@ class WithTools(FilesCase):
         for number in range(60):
             with open(os.path.join(keep, f"2020-01-01 00-00-{number:02} a.txt"), "w") as file:
                 file.write("x")
-        self.call("write_file", path="notes/dentist.md", text="x", mode="replace")
+        self.call("write_file", path="notes/dentist.md", text="x", replace=True)
         self.assertEqual(len(os.listdir(keep)), 50)
+
+
+class Lines(unittest.TestCase):
+    """Which line a model means, and which part of it."""
+
+    TODO = (
+        "# To do\n"
+        "- [ ] call the dentist about Thursday\n"
+        "- [ ] return the library books\n"
+        "- [x] water the plants\n"
+        "- [ ] buy a present for Mia\n"
+    )
+    SHOPPING = "milk, bread, tomatoes, coffee\n"
+    CAR = "# Car\nThe inspection is in March. The tyres need 2.4 bar in front. It is red.\n"
+    NUMBERS = "Ada: 0171 100\nGrace: 0171 200\nLeo: 0171 300\n"
+
+    def changes(self, text, line, new, *lines):
+        """Only the ``lines`` change, each from something to something."""
+        changed, _ = change(text, line, new, "a.md")
+        wanted = text
+        for old, instead in lines:
+            self.assertIn(old, wanted)
+            wanted = wanted.replace(old, instead)
+        self.assertEqual(changed, wanted)
+
+    def test_an_entry(self):
+        dentist = "- [ ] call the dentist about Thursday"
+        for line, new, wanted in (
+            (dentist, "- [x] call the dentist about Thursday", "- [x]"),
+            ("[ ] call the dentist about Thursday", "[x] call the dentist about Thursday", "- [x]"),
+            ("call the dentist about Thursday", "[x] call the dentist about Thursday", "- [x]"),
+            ("Call the dentist", "[x] call the dentist about Thursday", "- [x]"),
+            ("call the dentist about thursday.", "* call the dentist about Thursday", "* [ ]"),
+            (
+                "[- ] call the dentist about Thursday",
+                "[-x] call the dentist about Thursday",
+                "- [x]",
+            ),
+            ("dentist", "- [X]  call the dentist about Thursday", "- [x]"),
+        ):
+            with self.subTest(line, new=new):
+                self.changes(self.TODO, line, new, ("- [ ] call", f"{wanted} call"))
+
+    def test_in_other_words(self):
+        """The user says "I have returned the books", and the model writes this down as the line."""
+        books, dentist = "- [ ] return the library books", "- [ ] call the dentist about Thursday"
+        for line, new, old, wanted in (
+            ("I have returned the library books", "[x] I have returned the library books",
+             books, "- [x] return the library books"),
+            ("Returned library book", "✓ Returned library book",
+             books, "- [x] return the library books"),
+            ("I returned the library books", "library books returned",
+             books, "- [ ] library books returned"),
+            ("Called the dentist about Thursday", "- [x]", dentist, dentist.replace("[ ]", "[x]")),
+            ("dentist", "[x]", dentist, dentist.replace("[ ]", "[x]")),
+            ("- [ ] call the dentist about Thursday", "[x]",
+             dentist, dentist.replace("[ ]", "[x]")),
+        ):  # fmt: skip
+            with self.subTest(line, new=new):
+                self.changes(self.TODO, line, new, (old, wanted))
+        for line in ("I have bought a present", "the books about Thursday and Mia"):
+            with self.subTest(line), self.assertRaises(NotFound):
+                change(self.TODO, line, "x", "a.md")
+
+    def test_what_is_left_out_stays(self):
+        """A model names some words, and repeats them, but not what stands around them."""
+        dentist = "- [ ] call the dentist about Thursday"
+        present = "- [ ] buy a present for Mia"
+        books = "- [ ] return the library books"
+        for line, new, old, wanted in (
+            ("call the dentist", "[x] call the dentist", dentist, dentist.replace("[ ]", "[x]")),
+            ("dentist", "- [x] dentist", dentist, dentist.replace("[ ]", "[x]")),
+            ("a present", "✅ a present", present, present.replace("[ ]", "[x]")),
+            ("the dentist", "meet the dentist", dentist, dentist.replace("call", "meet")),
+            ("call the dentist", "call the dentist (done)", dentist, f"{dentist} (done)"),
+            ("library books", "✔️ Return library books", books, "- [x] Return library books"),
+            ("library books", "library books (3)", books, f"{books} (3)"),
+            # What stands on the same side is meant to be there instead.
+            ("present", "present for Tom", present, present.replace("Mia", "Tom")),
+            ("present", "a present for Tom", present, present.replace("Mia", "Tom")),
+            (
+                "call the dentist",
+                "call the dentist on Friday",
+                dentist,
+                "- [ ] call the dentist on Friday",
+            ),
+            ("dentist", "Call the dentist on Friday", dentist, "- [ ] Call the dentist on Friday"),
+        ):
+            with self.subTest(line, new=new):
+                self.changes(self.TODO, line, new, (old, wanted))
+        for new, wanted in (
+            ("Grace Miller", "Grace Miller: 0171 200"),
+            ("Grace: 0171 999", "Grace: 0171 999"),
+            ("Grace 0999 5", "Grace 0999 5"),
+            ("Grace (work): 0171 200", "Grace (work): 0171 200"),
+            ("✓ Grace", "✓ Grace: 0171 200"),
+        ):
+            with self.subTest(new):
+                self.changes(self.NUMBERS, "Grace", new, ("Grace: 0171 200", wanted))
+        for new in ("library books", "- [ ] library books"):
+            with self.subTest(new), self.assertRaisesRegex(ToolError, 'or "" to delete it'):
+                change(self.TODO, "library books", new, "a.md")
+
+    def test_only_some_words(self):
+        """What the new text does not mention stays."""
+        for text, line, new, old, instead in (
+            (self.TODO, "Thursday", "Friday", "Thursday", "Friday"),
+            (self.TODO, "for mia", "for Tom", "Mia", "Tom"),
+            (self.TODO, "present", "buy a present for Tom", "Mia", "Tom"),
+            (
+                self.TODO,
+                "a present is for Mia",
+                "a present for Tom",
+                "buy a present for Mia",
+                "a present for Tom",
+            ),
+            (self.NUMBERS, "Grace", "Grace: 0171 999", "200", "999"),
+            (self.NUMBERS, "Grace: 0171 200", "Grace: 0171 999", "200", "999"),
+            (
+                self.CAR,
+                "The tyres need 2.4 bar in front.",
+                "The tyres need 2.5 bar.",
+                "2.4 bar in front",
+                "2.5 bar",
+            ),
+            (self.CAR, "tyres need 2.4 bar", "The tyres need 2.5 bar in front.", "2.4", "2.5"),
+            (
+                self.CAR,
+                "tyres",
+                "The inspection is in March. The tyres need 2.5 bar in front. It is red.",
+                "2.4",
+                "2.5",
+            ),
+            (self.CAR, "It is red", "It is blue.", "red", "blue"),
+            (self.CAR, "2.4 bar", "2.5 bar", "2.4", "2.5"),
+            ("牛乳を買う\nパンを買う\n", "牛乳", "卵", "牛乳", "卵"),
+        ):
+            with self.subTest(line, new=new):
+                self.changes(text, line, new, (old, instead))
+
+    def test_one_of_several_in_a_line(self):
+        for line, new, wanted in (
+            ("milk", "", "bread, tomatoes, coffee"),
+            ("bread", "", "milk, tomatoes, coffee"),
+            ("Coffee", "", "milk, bread, tomatoes"),
+            ("tomatoes", "peppers", "milk, bread, peppers, coffee"),
+            ("milk", "peppers", "peppers, bread, tomatoes, coffee"),
+            ("coffee", "coffee, eggs", "milk, bread, tomatoes, coffee, eggs"),
+            ("milk", "bread, tomatoes, coffee", "bread, tomatoes, coffee"),
+            ("milk, bread, tomatoes, coffee", "tea", "tea"),
+        ):
+            with self.subTest(line, new=new):
+                self.changes(self.SHOPPING, line, new, (self.SHOPPING, wanted + "\n"))
+        self.changes("- [ ] milk, buttermilk; tea\n", "milk", "", ("milk, b", "b"))
+        self.changes("- [ ] call Bob, buy tea\n", "call Bob", "[x] call Bob", ("[ ]", "[x]"))
+
+    def test_deleting(self):
+        for text, line, gone in (
+            (self.TODO, "library books", "- [ ] return the library books\n"),
+            (self.TODO, "- [ ] return the library books\n", "- [ ] return the library books\n"),
+            (self.NUMBERS, "leo", "Leo: 0171 300\n"),
+            (self.CAR, "tyres", "The tyres need 2.4 bar in front. "),
+            (self.CAR, "The inspection is in March.", "The inspection is in March. "),
+            (self.CAR, "It is red.", " It is red."),
+            ("one\ntwo", "two", "\ntwo"),
+        ):
+            with self.subTest(line):
+                self.changes(text, line, "", (gone, ""))
+
+    def test_adding(self):
+        """New entries look like the others."""
+        self.assertEqual(
+            add(self.TODO, "call Bob", "a.md"),
+            (self.TODO + "- [ ] call Bob\n", 'Added "call Bob" to a.md.'),
+        )
+        for text, new, wanted in (
+            (self.TODO, "- Call Bob\n", "- [ ] Call Bob\n"),
+            (self.TODO, "[x] call Bob", "- [x] call Bob\n"),
+            (self.TODO, "* call Bob", "* [ ] call Bob\n"),
+            (self.TODO, "one\ntwo", "- [ ] one\n- [ ] two\n"),
+            (self.TODO, "# Later\none", "# Later\none\n"),
+            (self.TODO, "Bob:\n* one\n* two", "Bob:\n* one\n* two\n"),
+            ("1. one\n9) two\n", "ten\neleven", "10) ten\n11) eleven\n"),
+            ("- [x] a\r\n", "b\nc", "- [ ] b\r\n- [ ] c\r\n"),
+            (self.SHOPPING, "eggs", "eggs\n"),
+            ("", "b", "b\n"),
+        ):
+            with self.subTest(text[-20:], new=new):
+                self.assertEqual(add(text, new, "a.md")[0], text + wanted)
+        self.assertEqual(add("a", "b", "a.md")[0], "a\nb\n")
+        self.assertEqual(add("a\n\n", "b", "a.md")[0], "a\nb\n\n")
+        self.assertEqual(add("  \n", "b", "a.md")[0], "b\n")
+        with self.assertRaisesRegex(ToolError, "Say what to add"):
+            add("a", " \n", "a.md")
+
+    def test_adding_with_what_is_there(self):
+        """Some models write everything again. It must not be there twice then."""
+        for text, new, wanted in (
+            (
+                self.SHOPPING,
+                "Milk, bread, tomatoes, coffee, eggs",
+                "Milk, bread, tomatoes, coffee, eggs\n",
+            ),
+            ("# Shop\n- milk, bread\n", "milk, bread, eggs", "# Shop\n- milk, bread, eggs\n"),
+            (self.NUMBERS, self.NUMBERS + "Mona: 5", self.NUMBERS + "Mona: 5\n"),
+            ("milk\n", "milk, bread", "milk\nmilk, bread\n"),
+        ):
+            with self.subTest(new):
+                self.assertEqual(add(text, new, "a.md")[0], wanted)
+
+    def test_what_is_on_a_list_already(self):
+        """A model that shall take something off a list may use the wrong tool for it."""
+        for text, new in (
+            (self.SHOPPING, "Bread"),
+            (self.SHOPPING, "coffee, bread"),
+            (self.SHOPPING, self.SHOPPING),
+            (self.TODO, "- [ ] buy a present for mia."),
+        ):
+            with self.subTest(new), self.assertRaisesRegex(ToolError, "already. change_line can"):
+                add(text, new, "a.md")
+        for text, new, more in (
+            (self.SHOPPING, "eggs\nmilk", "eggs\n"),  # only what is new
+            (self.SHOPPING, "eggs, milk", "eggs, milk\n"),
+            (self.TODO, "water the plants", "- [ ] water the plants\n"),  # it was done, once
+            ("ran 5 km\n", "ran 5 km", "ran 5 km\n"),
+        ):
+            with self.subTest(new):
+                self.assertEqual(add(text, new, "a.md")[0], text + more)
+        self.assertEqual(add(self.SHOPPING, "eggs\nmilk", "a.md")[1], 'Added "eggs" to a.md.')
+
+    def test_adding_with_the_wrong_tool(self):
+        self.changes(self.SHOPPING, "", "eggs", ("coffee\n", "coffee\neggs\n"))
+        self.changes(self.TODO, "\n", "Call Bob", ("Mia\n", "Mia\n- [ ] Call Bob\n"))
+        # A line that is not there has to be corrected, and not to be added.
+        with self.assertRaisesRegex(NotFound, "Use one of these lines:\nmilk, bread"):
+            change(self.SHOPPING, "eggs", "[x] eggs", "a.md")
+
+    def test_more_lines_around_one(self):
+        """The old line stays, even if the model has only guessed how it looks."""
+        for text, line, new, old, instead in (
+            (self.SHOPPING, "- Milk", "- Milk\n- Eggs", "coffee\n", "coffee\nEggs\n"),
+            (
+                self.TODO,
+                "library books",
+                "a\nlibrary books\nb",
+                "- [ ] return the library books\n",
+                "- [ ] a\n- [ ] return the library books\n- [ ] b\n",
+            ),
+            (
+                self.TODO,
+                "[ ] water the plants",
+                "[ ] water the plants\n[ ] b",
+                "plants\n",
+                "plants\n- [ ] b\n",
+            ),
+            (
+                self.TODO,
+                "plants",
+                "- plants\n- [x] b\n* c",
+                "plants\n",
+                "plants\n- [x] b\n* [ ] c\n",
+            ),
+            (
+                self.TODO,
+                "- [x] water the plants",
+                "- [x] water the plants\n- [ ] b",
+                "plants\n",
+                "plants\n- [ ] b\n",
+            ),
+        ):
+            with self.subTest(line, new=new):
+                self.changes(text, line, new, (old, instead))
+
+    def test_several_lines(self):
+        old = "- [ ] return the library books\n- [ ] buy a present for Mia"
+        both = ("[ ] return", "[x] return"), ("[ ] buy", "[x] buy")
+        self.changes(self.TODO, old, old.replace("[ ]", "[x]"), *both)
+        self.changes(self.TODO, self.TODO, self.TODO.replace("Mia", "Tom"), ("Mia", "Tom"))
+        self.changes(self.NUMBERS, "Ada\nLeo", "", ("Ada: 0171 100\n", ""), ("Leo: 0171 300\n", ""))
+        self.changes(self.NUMBERS, "Leo", "Leo: 0171 300\nMona: 5", ("300", "300\nMona: 5"))
+        self.changes(
+            self.NUMBERS,
+            "Grace\nLeo",
+            "Grace and Leo: 7",
+            ("Grace: 0171 200\nLeo: 0171 300", "Grace and Leo: 7"),
+        )
+        text = self.TODO.replace("\n", "\r\n")
+        self.changes(
+            text, "dentist", "a\nb", ("- [ ] call the dentist about Thursday", "- [ ] a\r\nb")
+        )
+        self.changes("1. one\n2. two\n1. one\n", "one", "1. three", ("1. one\n2.", "1. three\n2."))
+
+    def test_what_is_not_clear(self):
+        for line, new, problem in (
+            (
+                "the",
+                "x",
+                'Several lines of a.md are like "the". Write the whole line that is meant:\n- [ ] call',
+            ),
+            (
+                "call the doctor",
+                "",
+                'There is no line "call the doctor" in a.md. Use one of these lines:',
+            ),
+            ("bicycle", "x", "- [ ] buy a present for Mia"),
+            ("water the plants", "water the plants", "would change nothing"),
+            ("dentist\nplants", "a\nb\nc", "not next to each other"),
+            ("\n", "", "Say what to add"),
+        ):
+            with self.subTest(line), self.assertRaises(ToolError) as caught:
+                change(self.TODO, line, new, "a.md")
+            self.assertIn(problem, str(caught.exception))
+        # Of a long file, only the lines are named that have something to do with it.
+        text = (
+            "".join(f"- person {number}: 0171 {number:03}\n" for number in range(50)) + "- Leo: 5\n"
+        )
+        with self.assertRaises(ToolError) as caught:
+            change(text, "Leo: [old number] 0171", "Leo: 6", "a.md")
+        self.assertIn("\n- Leo: 5", str(caught.exception))
+        self.assertLess(len(str(caught.exception)), 300)
 
 
 class LittleRoom(FilesCase):
@@ -595,8 +940,14 @@ class AroundTheServer(FilesCase):
                 self.assertIn("ERROR", self.call("read_file", path=path))
                 with self.assertRaises(RpcError):
                     self.client_.read_resource(from_path(os.path.join(self.base, path)))
-                for mode in ("new", "append", "replace"):
-                    self.assertIn("ERROR", self.call("write_file", path=path, text="x", mode=mode))
+                for tool, arguments in (
+                    ("write_file", {"text": "x"}),
+                    ("write_file", {"text": "x", "replace": True}),
+                    ("add_line", {"text": "x"}),
+                    ("change_line", {"line": "secret", "new": "x"}),
+                ):
+                    answer = self.call(tool, path=path, **arguments)
+                    self.assertRegex(answer, "ERROR.*(There is no|belongs to|is not shared)")
         self.assertIn("ERROR", self.call("write_file", path="home/plugins/x.py", text="x"))
         self.assertFalse(os.path.exists(os.path.join(self.base, "home/plugins/x.py")))
         self.assertFalse(os.path.exists(os.path.join(self.base, "home/plugins/new.py")))

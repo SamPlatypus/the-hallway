@@ -407,14 +407,14 @@ class Completions(ApiCase):
             return "ok"
 
         with mock.patch.object(termux, "program", return_value=None):
-            fake = self.model(call("lamp", on=True), "I cannot.")
+            fake = self.model(call("lamp", on=True), "I have done it.")
             self.app_with(fake, lamp)
+            message = self.chat("Light!").json["choices"][0]["message"]
             self.assertEqual(
-                self.chat("Light!").json["choices"][0]["message"]["content"], "I cannot."
+                message["content"],
+                "This has to be allowed first, with: hallway config chat.allow lamp",
             )
-            told = fake.requests[-1][2]["messages"][-1]["content"]
-            self.assertIn("hallway config chat.allow lamp", told)
-            self.assertEqual(done, [])
+            self.assertEqual((len(fake.requests), done), (1, []))
             fake.answers = [call("lamp", on=True), "Done."]
             self.app.chat.allow = ["lamp"]
             self.chat("Light!")

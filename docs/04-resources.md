@@ -18,7 +18,7 @@ $ hallway serve --read documents: --write notes=~/notes \
 | Option | What clients can do | Tools for models |
 | --- | --- | --- |
 | `--read [NAME=]DIR` | Read and search the files in a folder | `list_files`, `read_file`, `search_files` |
-| `--write [NAME=]DIR` | Also create and change text files | `write_file` |
+| `--write [NAME=]DIR` | Also create and change text files | `write_file`, `add_line`, `change_line` |
 | `--database [NAME=]FILE` | Query an SQLite database | `query_database` |
 | `--phone` | See battery, memory, storage and the model of the phone | `phone_status` |
 | `--phone clipboard,location` | Also see private things, each by its name | `read_resource` |
@@ -93,6 +93,7 @@ flowchart LR
 | `resources/checks.py` | Converts and checks what takes the place of a variable. |
 | `resources/sharing.py` | `app.share`, and with `cli/sharing.py` the options above. |
 | `resources/files.py`, `file_tools.py`, `search.py` | Folders. |
+| `resources/change.py` | Finds the line that a model means, and changes nothing else. |
 | `resources/databases.py` | SQLite databases. |
 | `resources/local_api.py` | Web services nearby. |
 | `resources/phone.py`, `device/` | Facts about the phone, from Android's own files and from Termux:API. |
@@ -127,10 +128,24 @@ the file if there is only one of that name. If not, the answer says what there i
 is no notes/dentst.md. Did you mean notes/dentist.md?*
 
 **A model cannot destroy a file by accident.** `write_file` only creates new files, unless
-the model asks to append or to replace. It is marked as destructive, so that apps ask
-their user. The old text of a replaced file is kept in the server's own folder, and at any
-moment there is either the old or the new file, never half of one. What is not text is
-never overwritten.
+the model asks to replace one. All tools that write are marked as destructive, so that apps
+ask their user. The old text of a changed file is kept in the server's own folder, and at
+any moment there is either the old or the new file, never half of one. What is not text is
+never overwritten. A path such as `/etc/hosts` is refused, and not taken for a file of that
+name in the shared folder.
+
+**There is one tool for each verb.** To tick off an entry of a list, a small model without
+a better way writes the whole file again. Gemma 3 4B lost all other entries in 5 of 12 such
+requests. With `add_line` and `change_line`, nothing of that kind has happened, and people
+get what they have asked for much more often: 8 of 12 times with this model, and 10 of 12
+times with Gemma 4 E2B.
+
+**A line is found the way people name it.** *dentist* means `- [ ] call the dentist about
+Thursday` if no other line fits, and *I have returned the library books* means `- [ ] return
+the library books`. What the new text leaves out stays: `[x] call the dentist` ticks the box,
+and Thursday is still there. If several lines fit, or none, the answer lists those that are
+closest, and nothing changes. What stands on a list already is not added again, because a
+model that tries this usually wants to take it off.
 
 **Some things are never shared.** Hidden files, because programs keep passwords there.
 Links that lead out of the folder. And the folder of the server itself: a model that could

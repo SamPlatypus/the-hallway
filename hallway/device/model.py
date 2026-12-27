@@ -89,6 +89,7 @@ class LocalModel(LocalService):
         ``name``, and from llama-server also ``context`` (for how many tokens
         there is room), ``tools`` (whether its chat template knows them),
         ``ours`` (whether this is the template of :mod:`hallway.chat`),
+        ``strict`` (whether the user and the model have to take turns in it),
         ``system`` (whether it knows a system prompt), ``images``, ``build`` (the
         version of llama-server), and ``asleep`` (whether it has left the memory
         until the next question). Raises :class:`ToolError` if nobody answers.
@@ -104,10 +105,12 @@ class LocalModel(LocalService):
         found: dict[str, Any] = {"name": path.rpartition("/")[2] or self.model}
         room = (facts.get("default_generation_settings") or {}).get("n_ctx")
         abilities = facts.get("chat_template_caps") or {}
+        template = str(facts.get("chat_template") or "")
         for name, value in (
             ("context", room),
             ("tools", abilities.get("supports_tools")),
-            ("ours", OUR_TEMPLATE in str(facts.get("chat_template") or "") or None),
+            ("ours", OUR_TEMPLATE in template or None),
+            ("strict", "must alternate" in template or None),
             ("system", abilities.get("supports_system_role")),
             ("images", (facts.get("modalities") or {}).get("vision")),
             ("build", facts.get("build_info")),

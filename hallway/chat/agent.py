@@ -32,7 +32,7 @@ from .kept import WORTH_SECONDS
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
     from typing import Any
 
     from ..client import Client
@@ -49,13 +49,26 @@ READING, THOUGHT, TEXT, CALL = "reading", "thought", "text", "call"
 PROGRESS, RESULT, END = "progress", "result", "end"
 
 INTRODUCTION = "You are a helpful assistant on the user's phone."
+#: Each word of this was tried with several models. Without "directly, without a tool" they
+#: use one for everything, and without the examples they say that they have no access.
 _RULES = """Rules:
-- Small talk, general knowledge, translations and texts: answer directly, without a tool.
-- Questions about the user's own files, notes, data and phone, the current time or a \
-calculation: use the tool that fits. Never guess such things.
+- Small talk, general knowledge such as history or cooking, translations, ideas and texts such \
+as an email: answer directly, without a tool.
+- Questions about the user, such as appointments, plans, lists, notes and data, about the phone, \
+the current time or a calculation: use the tool that fits. You have access to all of this, so \
+never guess.
 - If you do not know in which file something is, look for it with a tool. Do not ask the user \
 for a path.
 - After the result has arrived, answer the question with it in one or two sentences."""
+
+#: What the model hears from the user when a tool did not do what it should. Small models
+#: overlook that in the result itself, and say that it has worked.
+_FAILED = (
+    "{} has failed. Read what it says, and correct it, or use another tool. If nothing is left to "
+    "try, tell me in one sentence that it did not work, and why."
+)
+_GIVE_UP = "{} has failed. Tell me in one sentence that it did not work, and why."
+_REFUSED = "No, I do not want that. Leave everything as it is, and answer in one short sentence."
 
 #: Stands behind the pictures of a question. Otherwise a small model looks for them
 #: among the files, and opens the same one again, or a similar one.
@@ -191,7 +204,8 @@ class Agent:
             self._facts = facts = self.model.about()
             # With our own template it reads the same either way, but only our own
             # grammar keeps a small model to the names of tools that exist.
-            self._form = Native() if facts.get("tools") and not facts.get("ours") else Written()
+            if facts.get("tools") and not facts.get("ours"):
+                self._form = Native(strict=bool(facts.get("strict")))
         return self._facts
 
     def tools(self) -> list[Tool]:
@@ -321,6 +335,8 @@ class Agent:
         read = written = 0
         while True:
             may_call = rounds < self.max_rounds
+            if not may_call:
+                _give_up(messages)
             reading = self._form.reading()
             for event in self._chat(tools, messages, may_call, cancel):
                 progress = event.get("prompt_progress")
@@ -364,13 +380,22 @@ class Agent:
                 yield Step(END, "tool_calls")
                 return
             rounds += 1
+            obstacles = []
             for call in calls:
                 tool = by_name.get(call.name)
                 if tool and not (tool.get("annotations") or {}).get("readOnlyHint"):
                     known = []
                 known.append(call)
                 yield Step(CALL, call=call)
-                yield from self._use(call, tool, messages, cancel)
+                obstacles.append((yield from self._use(call, tool, messages, cancel)))
+            if any(obstacles):
+                # The model cannot do anything about it, and small ones would claim
+                # that they have done the work. So the user hears the reason itself.
+                text = "\n".join(dict.fromkeys(filter(None, obstacles)))
+                messages.append({"role": "assistant", "content": text})
+                yield Step(TEXT, before + text)
+                yield Step(END, "stop")
+                return
 
     def _use(
         self,
@@ -378,9 +403,21 @@ class Agent:
         tool: Tool | None,
         messages: list[Message],
         cancel: CancelToken | None,
-    ) -> Iterator[Step]:
-        """Carry out a call and add its result to the conversation."""
-        refusal = self._refusal(call, tool)
+    ) -> Generator[Step, None, str]:
+        """Carry out a call and add its result to the conversation.
+
+        Returns why that is not possible, if nobody could be asked for permission.
+        """
+        hint = _FAILED.format(call.name)
+        refusal = obstacle = ""
+        if tool is None:
+            refusal = f"There is no tool {call.name}."
+        else:
+            answer = self._may(call, tool)
+            if isinstance(answer, str):
+                refusal = obstacle = answer
+            elif not answer:
+                refusal, hint = "The user does not want this. Nothing was done.", _REFUSED
         if refusal:
             result = {"content": [{"type": "text", "text": refusal}], "isError": True}
         else:
@@ -391,20 +428,19 @@ class Agent:
                 else:
                     result = step
         content = self._content(result)
-        messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
         failed = bool(result.get("isError"))
+        message: Message = {"role": "tool", "tool_call_id": call.id, "content": content}
+        if failed and not obstacle:
+            message["hint"] = hint
+        messages.append(message)
         yield Step(RESULT, _result_text(content), call=call, failed=failed)
+        return obstacle
 
-    def _refusal(self, call: Call, tool: Tool | None) -> str:
-        """Why a tool must not be used. Empty if it may."""
-        if tool is None:
-            return f"There is no tool {call.name}."
+    def _may(self, call: Call, tool: Tool) -> bool | str:
+        """Whether the user allows a call. A text says why nobody could be asked."""
         if self.confirm is None or (tool.get("annotations") or {}).get("readOnlyHint"):
-            return ""
-        answer = self.confirm(call, tool)
-        if isinstance(answer, str):
-            return answer
-        return "" if answer else "The user does not want this. Nothing was done."
+            return True
+        return self.confirm(call, tool)
 
     def _call(self, call: Call, cancel: CancelToken | None) -> Iterator[Step | dict[str, Any]]:
         """Yields what a tool reports, and at the end its result."""
@@ -548,6 +584,16 @@ def _spoken(reading: Reading, calls: list[Call], number: int) -> Message:
             call.id = call.id or f"call_{number}_{index}"
         message["tool_calls"] = [call.to_dict() for call in calls]
     return message
+
+
+def _give_up(messages: Sequence[Message]) -> None:
+    """The model may not use a tool any more, so the user does not tell it to try one."""
+    for message in reversed(messages):
+        if message["role"] != "tool":
+            return
+        name, failed, _ = message.get("hint", "").partition(" has failed. ")
+        if failed:
+            message["hint"] = _GIVE_UP.format(name)
 
 
 def _point_out(message: Message) -> Message:

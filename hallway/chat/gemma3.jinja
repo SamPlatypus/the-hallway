@@ -96,7 +96,7 @@
     {%- endfor -%}
     {{ '```\nTo use a tool, write nothing but the call, like this:\n```tool_call\n{"name": "calculate", "arguments": {"expression": "2 + 3"}}\n```\nYou then get its result, and can answer or use another tool.' }}
 {%- endmacro -%}
-{%- set rules = 'Rules:\n- Small talk, general knowledge, translations and texts: answer directly, without a tool.\n- Questions about the user\'s own files, notes, data and phone, the current time or a calculation: use the tool that fits. Never guess such things.\n- If you do not know in which file something is, look for it with a tool. Do not ask the user for a path.\n- After the result has arrived, answer the question with it in one or two sentences.' -%}
+{%- set rules = 'Rules:\n- Small talk, general knowledge such as history or cooking, translations, ideas and texts such as an email: answer directly, without a tool.\n- Questions about the user, such as appointments, plans, lists, notes and data, about the phone, the current time or a calculation: use the tool that fits. You have access to all of this, so never guess.\n- If you do not know in which file something is, look for it with a tool. Do not ask the user for a path.\n- After the result has arrived, answer the question with it in one or two sentences.' -%}
 {%- if messages and messages[0].role in ['system', 'developer'] -%}
     {%- set opening = text_of(messages[0]) -%}
     {%- set others = messages[1:] -%}
