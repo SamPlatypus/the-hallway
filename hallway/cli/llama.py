@@ -29,8 +29,8 @@ if TYPE_CHECKING:
 #: Reading some gigabytes from the storage of an old phone takes that long.
 _START_SECONDS = 600.0
 _GET_ONE = """\
-There is no language model yet. This downloads Gemma 3 with 4 billion parameters, 4 GB:
-  llama download -hf ggml-org/gemma-3-4b-it-GGUF:Q8_0
+There is no language model yet. This downloads a small one, Gemma 4 E2B with 2.8 GB:
+  llama download -hf ggml-org/gemma-4-E2B-it-GGUF:Q4_0
 Any other file that ends with .gguf will do as well, for example in ~/models"""
 
 

@@ -484,9 +484,10 @@ def explain(exc: BaseException, database: SharedDatabase, sql: str) -> ToolError
         used = [table for name, table in tables.items() if name.lower() in sql.lower()]
         shown = [table.describe() for table in (used or tables.values())][:8]
         hint = " There are: " + "; ".join(shown)
-        name = re.search(r"no such table: (\S+\.\w{2,4})$", text)
-        if name is not None:  # "calendar.txt" is not the table "txt" of "calendar"
-            hint += f". A file such as {name[1]} is not in a database. Use another tool for it"
+        name = re.search(r"no such table: (\S+)$", text)
+        if name is not None:
+            # "calendar" may be the file "calendar.txt". Without this, models give up.
+            hint += f". If {name[1]} is a file or a note, use another tool to find it"
     return ToolError(f"The query cannot be used: {text}.{hint}")
 
 

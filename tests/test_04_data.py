@@ -148,9 +148,11 @@ class SharedDatabases(DataCase):
 
     def test_a_file_is_not_a_table(self):
         """Small models take the calendar for a database."""
-        found = self.call(self.start(), "query_database", sql="SELECT * FROM calendar.txt")
-        self.assertIn("no such table: calendar.txt. There are: customers(", found)
-        self.assertIn("A file such as calendar.txt is not in a database. Use another", found)
+        client = self.start()
+        for name in ("calendar.txt", "calendar"):
+            found = self.call(client, "query_database", sql=f"SELECT * FROM {name} WHERE x = 1")
+            self.assertIn(f"no such table: {name}. There are: customers(", found)
+            self.assertIn(f"If {name} is a file or a note, use another tool to find it", found)
 
     def test_room_for_results(self):
         """A chat tells how much the model can still read."""
@@ -643,8 +645,18 @@ class Phone(DataCase):
         self.assertIn("own", json.loads(self.text(client, "device://storage")))
         self.assertIn("cores", json.loads(self.text(client, "device://system")))
         status = self.call(client, "phone_status")
-        for word in ("Time: ", "Memory: ", "Storage: ", "System: "):
+        for word in ("Time: ", "Free memory: ", "Free storage: ", "System: "):
             self.assertIn(word, status)
+        for battery, text in (
+            ({"percent": 63, "charging": True, "status": "charging"}, "63 % (charging)"),
+            ({"percent": 100, "charging": True, "status": "full"}, "100 % (full)"),
+            (
+                {"percent": 7, "charging": False, "status": "discharging", "temperature": 29.4},
+                "7 % (not charging, 29 °C)",
+            ),
+        ):
+            with mock.patch.object(facts, "battery", return_value=battery):
+                self.assertIn(f"\nBattery: {text}\n", self.call(client, "phone_status"))
         durations = {600: "10 minutes", 5 * 3600: "5 hours", 10 * 86400: "10 days"}
         for seconds, text in durations.items():
             system = {"system": "Android", "running_seconds": seconds}

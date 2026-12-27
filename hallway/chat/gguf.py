@@ -2,7 +2,8 @@
 
 The files of llama.cpp begin with facts: how the model is built, how long a text
 may be, and the template that puts a conversation into the form that it knows.
-Nothing else is read here, so this takes a moment even for gigabytes.
+Then comes a list of its parts. The parts themselves are not read here, so this
+takes a moment even for gigabytes.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import mmap
 import os
 import struct
+from itertools import pairwise
 
 from ..errors import ToolError
 
@@ -23,6 +25,9 @@ _NUMBERS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: 
 _NUMBERS[12] = "d"
 _TEXT, _LIST = 8, 9
 _ARCHITECTURE, _TEMPLATE = "general.architecture", "tokenizer.chat_template"
+_ALIGNMENT = "general.alignment"
+#: A table with a row for each word, and half of a small Gemma 4. A token needs one row.
+_TABLE = "per_layer_token_embd.weight"
 #: What says how much memory a conversation needs.
 _MEMORY = (
     "attention.head_count",
@@ -43,9 +48,12 @@ class ModelFile:
         try:
             self.size = os.path.getsize(path)
             with open(path, "rb") as file:
-                facts = _read(file.fileno(), self.size)
+                facts, table = _read(file.fileno(), self.size)
         except (OSError, ValueError, struct.error) as exc:
             raise ToolError(f"{path} cannot be read as a language model: {exc}") from exc
+        #: How many bytes can stay in the file, because hardly any of them are needed at a
+        #: time. Android may take their memory whenever it likes.
+        self.table_bytes = table
         #: How it is built, such as ``gemma3``.
         self.architecture = str(facts.get(_ARCHITECTURE, ""))
         #: The template for conversations. Empty if there is none.
@@ -74,11 +82,12 @@ class ModelFile:
         return "<start_of_turn>" in self.template and "tools" not in self.template
 
 
-def _read(fd: int, size: int) -> dict[str, Any]:
+def _read(fd: int, size: int) -> tuple[dict[str, Any], int]:
+    """The facts, and how large the table is that stays in the file."""
     with mmap.mmap(fd, min(size, _MAX_FACTS), access=mmap.ACCESS_READ) as data:
         if data[:4] != b"GGUF":
             raise ValueError("it is not a GGUF file")
-        number, _, count = struct.unpack_from("<IQQ", data, 4)
+        number, parts, count = struct.unpack_from("<IQQ", data, 4)
         if number not in (2, 3):
             raise ValueError(f"it is in version {number} of the format")
         found: dict[str, Any] = {}
@@ -95,11 +104,27 @@ def _read(fd: int, size: int) -> dict[str, Any]:
                 form = f"<{_NUMBERS[kind]}" if kind in _NUMBERS else ""
                 if not form:
                     if _TEMPLATE in found:
-                        break  # what matters came before it
+                        return found, 0  # what matters most came before it
                     raise ValueError(f"{key} has the unknown type {kind}")
                 found[key] = struct.unpack_from(form, data, at)[0]
                 at += struct.calcsize(form)
-        return found
+        try:
+            return found, _table(data, at, parts, size, found.get(_ALIGNMENT) or 32)
+        except (ValueError, struct.error):
+            return found, 0
+
+
+def _table(data: mmap.mmap, at: int, count: int, size: int, alignment: int) -> int:
+    """How large the table is, from where the parts begin."""
+    parts = []
+    for _ in range(count):
+        name, at = _text(data, at)
+        at += 4 + 8 * int(struct.unpack_from("<I", data, at)[0]) + 4  # its shape and type
+        parts.append((struct.unpack_from("<Q", data, at)[0], name))
+        at += 8
+    begin = -(-at // alignment) * alignment
+    parts = sorted([*parts, (size - begin, "")])
+    return sum(end - at for (at, name), (end, _) in pairwise(parts) if name == _TABLE)
 
 
 def _text(data: mmap.mmap, at: int) -> tuple[str, int]:

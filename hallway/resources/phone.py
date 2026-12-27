@@ -104,21 +104,25 @@ def phone_status() -> str:
     lines = [f"Time: {time.strftime('%A %Y-%m-%d %H:%M')}"]
     battery = facts.battery()
     if battery:
-        details = [str(battery.get("status", ""))]
+        # If this were left out, some models would say that it is charging.
+        details = ["charging" if battery.get("charging") else "not charging"]
+        if battery.get("status") == "full":
+            details = ["full"]
         if "temperature" in battery:
             details.append(f"{battery['temperature']:.0f} °C")
-        lines.append(f"Battery: {battery['percent']} % ({', '.join(filter(None, details))})")
+        lines.append(f"Battery: {battery['percent']} % ({', '.join(details)})")
     else:
         lines.append("Battery: unknown")
     memory = facts.memory()
     if memory:
-        # "2 GB of 8 GB available" is read as 8 GB by some small models.
+        # What is free comes first, because small models read "2 GB of 8 GB available"
+        # as 8 GB, and "2 GB available (8 GB in all)" sometimes as well.
         available, total = memory.get("available", 0), memory.get("total", 0)
-        lines.append(f"Memory: {size_text(available)} available ({size_text(total)} in all)")
-    names = {"own": "Storage", "shared": "Shared storage", "card": "Memory card"}
+        lines.append(f"Free memory: {size_text(available)} (of {size_text(total)})")
+    names = {"own": "Free storage", "shared": "Free shared storage", "card": "Free on the card"}
     seen = set()
     for name, sizes in facts.storage().items():
-        text = f"{size_text(sizes['free'])} free ({size_text(sizes['total'])} in all)"
+        text = f"{size_text(sizes['free'])} (of {size_text(sizes['total'])})"
         if text not in seen:  # usually both are on the same device
             lines.append(f"{names[name]}: {text}")
         seen.add(text)

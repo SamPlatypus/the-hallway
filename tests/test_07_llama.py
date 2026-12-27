@@ -32,8 +32,13 @@ def _text(value):
     return struct.pack("<Q", len(data)) + data
 
 
-def write_model(path, facts=None, *, template=GEMMA, architecture="gemma3", context=32768):
-    """A file that begins like the one of a model. The rest is missing."""
+def write_model(
+    path, facts=None, *, template=GEMMA, architecture="gemma3", context=32768, parts=()
+):
+    """A file that begins like the one of a model. The rest is missing.
+
+    ``parts`` are names, and where they begin behind the list of all of them.
+    """
     values = [
         ("general.architecture", TEXT, _text(architecture)),
         ("general.size", 10, struct.pack("<Q", 5)),
@@ -50,10 +55,12 @@ def write_model(path, facts=None, *, template=GEMMA, architecture="gemma3", cont
     ]
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as file:
-        file.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(values)))
+        file.write(b"GGUF" + struct.pack("<IQQ", 3, len(parts), len(values)))
         for key, kind, data in values:
             file.write(_text(key) + struct.pack("<I", kind) + data)
-        file.write(b"\0" * 100)
+        for name, place in parts:
+            file.write(_text(name) + struct.pack("<IQQIQ", 2, 8, 4, 0, place))
+        file.write(b"\0" * (-file.tell() % 32 + 1000))
     return path
 
 
@@ -85,6 +92,27 @@ class ModelFiles(ServerCase):
         # Most models do not say how large a head is.
         self.assertEqual(model(**gemma).token_bytes, 34 * 4 * 640 * 2)
         self.assertEqual(model(block_count=34).token_bytes, 0)
+
+    def test_a_table_that_stays_in_the_file(self):
+        """Half of Gemma 4 E2B need not be in memory, so it fits on smaller phones."""
+        name = "per_layer_token_embd.weight"
+        for parts, size in (
+            ([("a", 0), (name, 160), ("b", 800)], 640),
+            ([("b", 800), (name, 160), ("a", 0)], 640),  # in any order
+            ([("a", 0), (name, 160)], 840),  # up to the end
+            ([("a", 0), ("b", 160)], 0),
+        ):
+            with self.subTest(parts):
+                model = ModelFile(write_model(self.path(), parts=parts))
+                self.assertEqual(model.table_bytes, size)
+        needed = llama.memory_for(model, 0)
+        model.table_bytes = 500
+        self.assertEqual(llama.memory_for(model, 0), needed - 500)
+        # The facts are complete, but the list of its parts is not.
+        with open(model.path, "r+b") as file:
+            file.truncate(model.size - 1000 - 60)
+        model = ModelFile(model.path)
+        self.assertEqual((model.table_bytes, model.context), (0, 32768))
 
     def test_who_needs_our_template(self):
         for template, wanted in (

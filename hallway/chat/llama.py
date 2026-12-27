@@ -134,8 +134,9 @@ def command(
 
 
 def memory_for(model: ModelFile, room: int) -> int:
-    """How many bytes the model needs, with room for so many tokens."""
-    return model.size + (model.token_bytes or _TOKEN_BYTES) * room + _MORE_BYTES
+    """How many bytes the model needs all the time, with room for so many tokens."""
+    weights = model.size - model.table_bytes
+    return weights + (model.token_bytes or _TOKEN_BYTES) * room + _MORE_BYTES
 
 
 def is_too_large(model: ModelFile, room: int) -> bool:
