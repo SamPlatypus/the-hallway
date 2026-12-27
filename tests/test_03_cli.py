@@ -428,8 +428,9 @@ class Serving(CommandCase):
             except TransportError:
                 return None
 
-        wait_until(lambda: os.path.exists(path), 10, "the socket")
-        self.assertEqual(connect(lambda: Client.unix(path)), ["calculate", "now"])
+        found = []
+        wait_until(lambda: found.append(connect(lambda: Client.unix(path))) or found[-1], 10)
+        self.assertEqual(found[-1], ["calculate", "now"])
         url = f"http://127.0.0.1:{port}/mcp"
         token = Home().read_token()
         wait_until(lambda: connect(lambda: Client.http(url, token=token)), 10, "HTTP")

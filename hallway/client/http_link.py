@@ -48,6 +48,8 @@ _PAUSE_SECONDS = 1.0
 _STEADY_SECONDS = 10.0
 #: How often a server may say that it is at another address.
 _MAX_MOVES = 5
+#: How long a server may take to notice that we are leaving.
+_BYE_SECONDS = 2.0
 
 
 class EventStream:
@@ -110,13 +112,13 @@ class HttpLink(Link):
             self._headers["Authorization"] = f"Bearer {token}"
         self._connect_seconds = connect_seconds
         self._lock = threading.Lock()
-        self._open: dict[tuple[bool, str | int], http.client.HTTPConnection] = {}
+        #: What has to be shut to end a request, or the stream that belongs to none.
+        self._open: dict[tuple[bool, str | int] | None, socket.socket] = {}
         self._session_id: str | None = None
         self._version: str | None = None
         self._legacy = False
         self._closed = False
         self._end = threading.Event()
-        self._stream: http.client.HTTPConnection | None = None
         #: Set by the client: maps a tool name to its mirrored parameters.
         self.param_headers: Callable[[str], dict[str, tuple[str, ...]]] | None = None
 
@@ -136,6 +138,28 @@ class HttpLink(Link):
         assert connection.sock is not None
         connection.sock.settimeout(None)  # the client enforces its own deadlines
         return connection
+
+    def _remember(
+        self, key: tuple[bool, str | int] | None, connection: http.client.HTTPConnection
+    ) -> socket.socket:
+        """Make sure that a connection ends together with this link.
+
+        Its socket is what counts. If the server wants to close the connection after
+        the response, ``http.client`` lets go of the socket, and only the response,
+        which may take forever, still has it.
+        """
+        sock: socket.socket = connection.sock
+        with self._lock:
+            if not self._closed:
+                self._open[key] = sock
+                return sock
+        connection.close()  # somebody was faster
+        raise TransportError("the connection is closed")
+
+    def _forget(self, key: tuple[bool, str | int] | None, sock: socket.socket) -> None:
+        with self._lock:
+            if self._open.get(key) is sock:
+                del self._open[key]
 
     def _build_headers(self, message: dict[str, Any] | None) -> dict[str, str]:
         headers = {**self._headers, "Accept": "application/json, text/event-stream"}
@@ -173,37 +197,48 @@ class HttpLink(Link):
         if self._closed:
             raise TransportError("the connection is closed")
         connection = self._connect()
-        is_request = "method" in message and "id" in message
-        key = jsonrpc.id_key(message["id"]) if is_request else None
-        if key is not None:
-            with self._lock:
-                self._open[key] = connection
+        if "method" not in message or "id" not in message:
+            self._send_one_way(connection, payload, message)
+            return
+        key = jsonrpc.id_key(message["id"])
+        sock = self._remember(key, connection)
         try:
             connection.request("POST", self._target, payload, self._build_headers(message))
         except (OSError, http.client.HTTPException) as exc:
-            if key is not None:
-                with self._lock:
-                    self._open.pop(key, None)
+            self._forget(key, sock)
             connection.close()
             raise TransportError(f"cannot send to {self.url}: {exc}") from exc
-        if key is None:
-            try:
-                with connection.getresponse() as response:
-                    response.read()
-                    if response.status >= 400:
-                        _log.debug("the server refused a notification: HTTP %d", response.status)
-            except (OSError, http.client.HTTPException) as exc:
-                _log.debug("sending a notification failed: %s", exc)
-            finally:
-                connection.close()
-            return
         threading.Thread(
-            target=self._receive, args=(connection, message, key), name="hallway-http", daemon=True
+            target=self._receive,
+            args=(connection, sock, message, key),
+            name="hallway-http",
+            daemon=True,
         ).start()
+
+    def _send_one_way(
+        self, connection: http.client.HTTPConnection, payload: bytes, message: dict[str, Any]
+    ) -> None:
+        """Send something that has no answer, except that it has arrived."""
+        connection.sock.settimeout(self._connect_seconds)  # nobody else watches the time
+        try:
+            connection.request("POST", self._target, payload, self._build_headers(message))
+        except (OSError, http.client.HTTPException) as exc:
+            connection.close()
+            raise TransportError(f"cannot send to {self.url}: {exc}") from exc
+        try:
+            with connection.getresponse() as response:
+                response.read()
+                if response.status >= 400:
+                    _log.debug("the server refused a notification: HTTP %d", response.status)
+        except (OSError, http.client.HTTPException) as exc:
+            _log.debug("sending a notification failed: %s", exc)
+        finally:
+            connection.close()
 
     def _receive(
         self,
         connection: http.client.HTTPConnection,
+        sock: socket.socket,
         message: dict[str, Any],
         key: tuple[bool, str | int],
     ) -> None:
@@ -231,9 +266,7 @@ class HttpLink(Link):
         except (OSError, http.client.HTTPException, TransportError, ValueError) as exc:
             problem, status = f"the connection broke: {exc}", 0
         finally:
-            with self._lock:
-                if self._open.get(key) is connection:
-                    del self._open[key]
+            self._forget(key, sock)
             connection.close()
         if self._legacy and events.last_id:
             self._resume(events, message["id"])
@@ -280,11 +313,7 @@ class HttpLink(Link):
         """Open a stream, or go on with one."""
         connection = self._connect()
         key = jsonrpc.id_key(request_id) if request_id is not None else None
-        with self._lock:
-            if key is None:
-                self._stream = connection
-            else:
-                self._open[key] = connection
+        sock = self._remember(key, connection)
         try:
             headers = self._build_headers(None)
             if events.last_id:
@@ -293,11 +322,7 @@ class HttpLink(Link):
             with connection.getresponse() as response:
                 yield response
         finally:
-            with self._lock:
-                if key is None:
-                    self._stream = None
-                else:
-                    self._open.pop(key, None)
+            self._forget(key, sock)
             connection.close()
 
     def _plain_response(self, media_type: str, body: bytes, message: dict[str, Any]) -> str:
@@ -325,9 +350,9 @@ class HttpLink(Link):
         if self._legacy:
             return False  # there a notification is needed
         with self._lock:
-            connection = self._open.get(jsonrpc.id_key(request_id))
-        if connection is not None:
-            _shut(connection)
+            sock = self._open.get(jsonrpc.id_key(request_id))
+        if sock is not None:
+            _shut(sock)
         return True
 
     def negotiated(self, version: str, legacy: bool) -> None:
@@ -361,19 +386,18 @@ class HttpLink(Link):
             self.on_quiet("the server does not report changes any more")
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._end.set()
         with self._lock:
-            connections = list(self._open.values())
-            if self._stream is not None:
-                connections.append(self._stream)
-        for connection in connections:
-            _shut(connection)
+            if self._closed:
+                return
+            self._closed = True
+            still_open = list(self._open.values())
+        self._end.set()
+        for sock in still_open:
+            _shut(sock)
         if self._session_id is not None:
             try:
                 connection = self._connect()
+                connection.sock.settimeout(_BYE_SECONDS)
                 connection.request("DELETE", self._target, headers=self._build_headers(None))
                 connection.getresponse().read()
                 connection.close()
@@ -382,11 +406,9 @@ class HttpLink(Link):
         self.on_closed("the connection was closed")
 
 
-def _shut(connection: http.client.HTTPConnection) -> None:
-    """Wake up a thread that is blocked reading from the connection."""
-    sock = connection.sock
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+def _shut(sock: socket.socket) -> None:
+    """Wake up a thread that is blocked reading from it."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass

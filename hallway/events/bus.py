@@ -57,7 +57,7 @@ _LEVELS = {"debug": "debug", "info": "info", "notice": "info", "warning": "warni
 class _State:
     """How far a handler has come."""
 
-    __slots__ = ("is_absent", "is_busy", "looked", "name", "seen")
+    __slots__ = ("is_absent", "is_busy", "looked", "name", "seen", "since")
 
     def __init__(self, name: str, seen: int) -> None:
         self.name = name
@@ -68,6 +68,8 @@ class _State:
         self.is_busy = False
         #: Whether it was withdrawn or switched off.
         self.is_absent = False
+        #: When the user has switched it on again.
+        self.since = 0.0
 
 
 class _Run(Sink):
@@ -140,6 +142,8 @@ class EventBus:
         self._era = object()
         self._is_looking = False  # or soon will be
         self._looks_again = False
+        #: How many events the server was too busy for. They are tried again soon.
+        self._postponed = 0
         self._newest = 0
         self._meeting = threading.Lock()
         self._states: dict[str, _State] = {}
@@ -222,10 +226,14 @@ class EventBus:
 
         Returns False if that takes longer than ``seconds``.
         """
+        self.wake()  # there may be something new from another program
+
+        def is_done() -> bool:
+            is_at_work = self._is_looking or self._runs or self._postponed
+            return not (self._is_running and is_at_work)
+
         with self._cond:
-            return self._cond.wait_for(
-                lambda: not self._is_running or not (self._is_looking or self._runs), seconds
-            )
+            return self._cond.wait_for(is_done, seconds)
 
     # -- as a part of a server --------------------------------------------
 
@@ -248,6 +256,7 @@ class EventBus:
         with self._cond:
             self._is_running = True
             self._is_looking = self._looks_again = False
+            self._postponed = 0
             self._era = object()
             self._states = {}
         self._shelf.publish()
@@ -294,6 +303,7 @@ class EventBus:
                 and (
                     bool(self._subscriptions)
                     or bool(self.registry.entries(KIND))
+                    or bool(self.registry.switched_off(KIND))  # and soon on again
                     # A plugin with a handler may appear at any time. A server that
                     # belongs to a single client finds it when that uses something.
                     or any(transport.name != "stdio" for transport in server.transports)
@@ -331,14 +341,21 @@ class EventBus:
     def wake(self) -> None:
         """Look at what has happened, soon and on another thread. May be called from any."""
         with self._cond:
-            self._looks_again = True
-            if self._is_looking or not self._is_running:
-                return
-            self._is_looking = True
-            era = self._era
+            era = self._begin_to_look()
         self._submit(era)
 
-    def _submit(self, era: object) -> None:
+    def _begin_to_look(self) -> object | None:
+        """Returns what :meth:`_submit` needs. Lock held.
+
+        That is None if another thread is at it, which will look once more then.
+        """
+        self._looks_again = True
+        if self._is_looking or not self._is_running:
+            return None
+        self._is_looking = True
+        return self._era
+
+    def _submit(self, era: object | None) -> None:
         assert self._server is not None
         if era is self._era and not self._server.pool.submit(lambda: self._look(era)):
             timer = threading.Timer(_RETRY_SECONDS, self._submit, (era,))
@@ -362,7 +379,7 @@ class EventBus:
                     _log.exception("events could not be passed on")
 
     def _pass_on(self) -> None:
-        self.registry.refresh()
+        self._notice_switches()
         newest = self.log.last_id()
         if newest < self._newest:
             # The file was damaged, and there is a new one.
@@ -400,16 +417,33 @@ class EventBus:
             entries = {entry.key: entry for entry in self.registry.entries(KIND)}
             for name, entry in entries.items():
                 state = self._states.get(name)
+                since = self._switched_on(name)
+                # What has happened while it was off or away was not meant for it. This server
+                # may notice much later that it is there again.
+                least = self.log.last_before(since) if since else 0
                 if state is None:
-                    seen = self.log.add_handler(name, self._beginning(entry))
-                    self._states[name] = _State(name, seen)
-                elif state.is_absent:
-                    # What has happened in the meantime was not meant for it.
-                    state.is_absent = False
-                    state.seen = state.looked = self.log.last_id()
-                    self.log.add_handler(name, state.seen, replace=True)
+                    seen = self.log.add_handler(name, self._beginning(entry), least)
+                    state = self._states[name] = _State(name, seen)
+                elif state.is_absent or since != state.since:
+                    if since == state.since:
+                        least = self._beginning(entry)
+                    state.seen = state.looked = self.log.add_handler(name, least, least)
+                state.since = since
             for name, state in self._states.items():
                 state.is_absent = name not in entries
+
+    def _notice_switches(self) -> None:
+        """Ask the registry what is new.
+
+        It says nothing about a handler that was switched off and on again since the last
+        time, because the handler is there as before.
+        """
+        self.registry.refresh()
+        if any(s.since != self._switched_on(s.name) for s in list(self._states.values())):
+            self._meet_handlers()
+
+    def _switched_on(self, name: str) -> float:
+        return self.registry.enabled_since(KIND, name)
 
     def _beginning(self, entry: Entry) -> int:
         """The last event that is none of the business of a new handler."""
@@ -480,15 +514,24 @@ class EventBus:
             if self._runs.pop(run.connection, None) is None:
                 return
             run.state.is_busy = False
-            if not is_refused:
-                self._cond.notify_all()
+            # Whoever waits must not think for a moment that this was the last event.
+            era = self._era if is_refused else self._begin_to_look()
+            self._postponed += is_refused
         run.connection.close("done")
         if is_refused:  # nothing is lost, because the log does not know about it yet
-            timer = threading.Timer(_RETRY_SECONDS, self.wake)
+            timer = threading.Timer(_RETRY_SECONDS, self._try_again, (era,))
             timer.daemon = True
             timer.start()
         else:
-            self.wake()
+            self._submit(era)
+
+    def _try_again(self, era: object) -> None:
+        with self._cond:
+            if era is not self._era:
+                return
+            self._postponed -= 1
+            next_era = self._begin_to_look()
+        self._submit(next_era)
 
     def _handle(self, request: RequestContext, params: dict[str, Any]) -> dict[str, Any]:
         """Call a handler. The last moment before it is the one that counts."""
@@ -496,9 +539,9 @@ class EventBus:
         if run is None:  # nobody else may ask for this
             raise RpcError(jsonrpc.METHOD_NOT_FOUND, f"Method not found: {request.method}")
         state, event = run.state, run.event
-        self.registry.refresh()
+        self._notice_switches()
         entry = self.registry.get(KIND, state.name)
-        if entry is None:
+        if entry is None or event.id <= state.seen:  # it was switched off just now
             return {}
         if not self.log.claim(state.name, state.seen, event.id):
             # Another process has dealt with it, or the file is a new one.

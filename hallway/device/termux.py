@@ -52,7 +52,8 @@ def call(
     """
     path = program(name)
     if path is None:
-        raise ToolError(f"{name} is missing. In Termux, run: pkg install termux-api")
+        package = "termux-tools" if name == "termux-open" else "termux-api"
+        raise ToolError(f"{name} is missing. In Termux, run: pkg install {package}")
     with _lock:
         since = time.monotonic() - _silent.get(name, -PAUSE_SECONDS)
     if since < PAUSE_SECONDS:

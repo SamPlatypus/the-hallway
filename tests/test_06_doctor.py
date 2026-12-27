@@ -190,17 +190,19 @@ class Everywhere(DoctorCase):
         config = Config.read(self.place.config)
         config.set("model", model.url)
         config.write()
-        model.pages["/props"] = (
-            200,
-            {
-                "model_path": "/models/gemma-3-4b-it-Q8_0.gguf",
-                "default_generation_settings": {"n_ctx": 8192},
-                "chat_template_caps": {"supports_tools": False},
-            },
-        )
+        about = {
+            "model_path": "/models/gemma-3-4b-it-Q8_0.gguf",
+            "default_generation_settings": {"n_ctx": 8192},
+            "chat_template_caps": {"supports_tools": False},
+            "is_sleeping": False,
+        }
+        model.pages["/props"] = 200, about
         self.examine(0)
-        self.assertFinds("ok", "gemma-3-4b-it-Q8_0.gguf answers at ", "room for 8192 tokens")
+        self.assertFinds("ok", "gemma-3-4b-it-Q8_0.gguf answers at ", "room for 8192 tokens | ")
         self.assertFinds("note", "Its chat template knows nothing about tools")
+        model.pages["/props"] = 200, {**about, "is_sleeping": True}
+        self.examine(0)
+        self.assertFinds("ok", "room for 8192 tokens, and rests until the next question")
         model.pages["/props"] = 401, {"error": {"message": "Invalid API Key"}}
         self.examine(1)
         self.assertFinds("fix", "The language model needs a key")

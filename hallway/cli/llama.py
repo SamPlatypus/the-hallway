@@ -12,13 +12,14 @@ import time
 from urllib.parse import urlsplit
 
 from ..chat import llama as server
-from ..chat.gguf import ModelFile, find_models
+from ..chat.gguf import ModelFile, find_models, size_of
 from ..config import Config
 from ..device import facts
 from ..device.model import DEFAULT_URL, LocalModel
 from ..device.paths import expand_path, shorten
 from ..errors import CannotAsk, HallwayError, ToolError
 from ..home import Home
+from ..server.signals import Bell
 from .terminal import styled
 
 TYPE_CHECKING = False
@@ -83,8 +84,7 @@ def llama(options: argparse.Namespace) -> int:
         if options.chat:
             return _chat(options, url)
         _explain(about, url, home, model, tools="--mcp-servers-config" in arguments)
-        code = process.wait()
-        raise HallwayError(_why_ended(code, log))
+        raise HallwayError(_why_ended(_wait_for_end(process), log))
     except KeyboardInterrupt:
         return 0
     finally:
@@ -119,10 +119,22 @@ def _choose(name: str | None, home: Home) -> ModelFile | None:
         return ModelFile(found[0])
     print("There are several models:")
     for each in found:
-        size = f"{os.path.getsize(each) / 1e9:.1f} GB"
+        size = f"{size_of(each) / 1e9:.1f} GB"
         print(f"  {styled(os.path.basename(each), 'bold')}  {styled(size, 'dim')}")
-    print("Choose one by a part of its name, such as: hallway llama 4b")
+    print(f"Choose one by a part of its name, such as: hallway llama {_only_of(found)}")
     return None
+
+
+def _only_of(paths: list[str]) -> str:
+    """What only the first of these names has: ``E2B`` in ``gemma-4-E2B-it.gguf``."""
+    name, *others = (os.path.basename(path) for path in paths)
+    words = name[: -len(".gguf")].split("-")
+    for count in range(1, len(words) + 1):
+        for start in range(len(words) - count + 1):
+            part = "-".join(words[start : start + count])
+            if len(part) > 1 and not any(part.lower() in other.lower() for other in others):
+                return part
+    return shlex.quote(paths[0])
 
 
 def _last(home: Home) -> str:
@@ -220,6 +232,20 @@ def _wait(
         if watched:
             print("\r\x1b[K", end="", file=sys.stderr, flush=True)
     raise HallwayError(f"llama-server does not get ready. What it says is in {shorten(log)}")
+
+
+def _wait_for_end(process: subprocess.Popen[bytes]) -> int:
+    """Sleep until llama-server has ended, or until a signal ends this program.
+
+    ``process.wait()`` could miss the signal, and a terminal tells only once that
+    somebody has closed it.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return process.wait()
+    with Bell("SIGCHLD") as bell:
+        while (code := process.poll()) is None:
+            bell.wait()
+    return code
 
 
 def _why_ended(code: int, log: str) -> str:

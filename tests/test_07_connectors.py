@@ -517,6 +517,36 @@ class Life(ConnectorCase):
         self.assertEqual(self.names(client), ["shop_second"])
         wait_until(lambda: len(changes) >= 1, what="news")
 
+    def test_something_new_before_it_counts_as_open(self):
+        """Another thread of it may be faster than the one that opens it."""
+
+        def second() -> str:
+            """The second."""
+            return "2"
+
+        for is_right, expected in ((True, ["lamp_second"]), (False, [])):
+            with self.subTest(is_right):
+                Lamp.history.clear()
+                publish, looks = manager.Plug.publish, []
+
+                def and_then(plug, is_right=is_right, publish=publish, looks=looks):
+                    publish(plug)
+                    if Lamp.history and not looks:  # it was opened, and its tools are known
+                        looks.append(plug.is_open)
+                        plug.connector.add(second)
+                        if not is_right:
+                            [item] = plug.connector.added()
+                            item.definition = lambda: {"name": "no name"}
+
+                app = self.app()
+                with mock.patch.object(manager.Plug, "publish", and_then):
+                    app.connectors.plug("lamp", Lamp, address="here")
+                    state = app.connectors.status
+                    wait_until(lambda state=state: state()["lamp"]["state"] == "open")
+                self.assertEqual(looks, [False])
+                self.assertEqual(self.names(self.ask(app)), [*expected, "lamp_switch"])
+        self.assertLogged("it offers something that cannot be used")
+
     def test_following_a_resource(self):
         class Meter(Connector):
             watches = False
@@ -539,9 +569,11 @@ class Life(ConnectorCase):
         )
         wait_until(lambda: Meter.wanted == [{"meter://power"}], what="the interest")
         time.sleep(0.2)
+        # It may have changed before the connector knew that somebody is interested.
+        self.assertEqual([params["uri"] for _, params in seen], ["meter://power"])
         self.assertEqual(app.connectors.status()["meter"]["state"], "open")
         meter.updated("meter://power")
-        wait_until(lambda: seen, what="the news")
+        wait_until(lambda: len(seen) == 2, what="the news")
         subscription.close()
         wait_until(lambda: Meter.wanted[-1] == set(), what="the end of the interest")
 
@@ -897,10 +929,10 @@ class Testing(ServerCase):
         with plug(Lamp, address="here", key="k") as lamp:
             self.assertEqual(lamp.connector.key, "k")
             self.assertEqual(lamp.run("switch", on="yes").text, "It is on.")
+            self.assertEqual(lamp.wait_for("changed").data, {"on": True})
             self.assertEqual(lamp.run("lamp_switch", on=False).text, "It is off.")
+            self.assertEqual(lamp.wait_for("lamp.changed").data, {"on": False})
             self.assertTrue(lamp.run("switch").is_error)
-            events = [lamp.wait_for("changed"), lamp.wait_for("lamp.changed")]
-            self.assertEqual(events[-1].data, {"on": False})
             with self.assertRaisesRegex(AssertionError, "there was no lamp.changed.*only: lamp.c"):
                 lamp.wait_for("changed", 0.01)
             self.assertEqual(json.loads(lamp.read("state/bath").text)["on"], False)

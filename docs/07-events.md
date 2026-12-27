@@ -116,6 +116,7 @@ flowchart LR
 
 Handlers live in the registry next to tools and prompts. So they are found in plugins the same
 way, can be switched off with `hallway disable porch.remember`, and `hallway check` shows them.
+What happens until `hallway enable porch.remember` is not meant for it.
 
 ## Decisions worth knowing
 

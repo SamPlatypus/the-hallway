@@ -45,6 +45,9 @@ _LOOK_SECONDS = 30.0
 _SAVING_SECONDS = 300.0
 #: When to try again if the server is busy.
 _RETRY_SECONDS = 1.0
+#: How far the times of files can lag behind the clock, in nanoseconds: by a tick of the
+#: kernel, and on a memory card by two seconds.
+_LAG, _SHARED_LAG = 20_000_000, 2_000_000_000
 
 
 class Updates:
@@ -61,6 +64,9 @@ class Updates:
         #: The same for the folders whose content appears in the list.
         self._trees: dict[str, Stamp] = {}
         self._follows_list = False
+        #: When a client has asked for something that nobody has looked at yet. What
+        #: changes from then on has to be reported. In nanoseconds, 0 if there is nothing.
+        self._since = 0
         #: All folders that have to be watched for this. Finding them can take
         #: a while, so it is never done on the thread for sockets.
         self._folders: list[str] = []
@@ -107,6 +113,7 @@ class Updates:
             self._list_was_read = False
         wanted = server.hub.watched_uris(), self._is_list_wanted(server)
         if wanted != (set(self._known), self._follows_list):
+            self._since = self._since or time.time_ns()
             self._submit(self._follow)
 
     def _is_list_wanted(self, server: Server) -> bool:
@@ -132,20 +139,31 @@ class Updates:
         if server is None:
             return
         unneeded = None
+        updated = []
         with self._lock:
             if not self._is_running:
                 return
+            since, self._since = self._since, 0
             # Whatever is known has to stay. Compared with something new, the
             # changes that nobody has looked at yet would be lost.
             known = {}
             for uri in server.hub.watched_uris():
                 paths = self._paths(uri)
                 before = self._known.get(uri)
-                is_known = before is not None and before[0] == paths
-                known[uri] = before if before and is_known else (paths, _stamp(paths))
+                if before is None or before[0] != paths:
+                    before = paths, _stamp(paths)
+                    # The client may have read it already, before it has changed.
+                    if paths and _last_change(*before) >= since - _lag_of(paths):
+                        updated.append(uri)
+                known[uri] = before
             self._known = known
             self._follows_list = self._is_list_wanted(server)
             trees = self._listed_folders() if self._follows_list else []
+            list_changed = any(
+                _last_change_below(path) >= since - _lag_of([path])
+                for path in trees
+                if path not in self._trees
+            )
             self._trees = {path: self._trees.get(path) or _tree_stamp(path) for path in trees}
             self._find_folders()
             if not self._folders:
@@ -160,6 +178,7 @@ class Updates:
             if self._watcher is not None:
                 server.reactor.call(self._look_later)
         self._stop_watcher(unneeded)
+        self._report(updated, list_changed)
         self.interest_changed()  # which may have happened in the meantime
 
     def _stop_watcher(self, watcher: Watcher | None) -> None:
@@ -257,7 +276,8 @@ class Updates:
                 now = _stamp(paths)
                 if now != before:
                     self._known[uri] = paths, now
-                    updated.append(uri)
+                    if self._paths(uri) == paths:  # its folder may not be shared any more
+                        updated.append(uri)
             list_changed = False
             for folder, before in self._trees.items():
                 now = _tree_stamp(folder)
@@ -268,10 +288,15 @@ class Updates:
                 self._watcher.refresh()
             finished = time.monotonic()
             self._next_check = finished + (finished - started) / _MAX_SHARE
-        for uri in updated:
-            server.hub.resource_updated(uri)
-        if list_changed:
-            server.hub.list_changed(RESOURCES)
+        self._report(updated, list_changed)
+
+    def _report(self, updated: list[str], list_changed: bool) -> None:
+        server = self._server
+        if server is not None:
+            for uri in updated:
+                server.hub.resource_updated(uri)
+            if list_changed:
+                server.hub.list_changed(RESOURCES)
 
 
 def _absolute(entry: Entry, path: str) -> str:
@@ -312,6 +337,33 @@ def _look_at(path: str) -> Stamp:
             continue
         inside.append((entry.name, status.st_size, status.st_mtime_ns))
     return (*found, *inside)
+
+
+def _lag_of(paths: list[str]) -> int:
+    return _SHARED_LAG if any(is_shared(path) for path in paths) else _LAG
+
+
+def _last_change(paths: list[str], stamp: Stamp) -> int:
+    """When something has changed last in what looks like this, in nanoseconds."""
+    times = [0]
+    for path, found in zip(paths, stamp, strict=True):
+        if found:
+            times += [time_ns for _, _, time_ns, *_ in (found, *found[3:])]
+        else:
+            times.append(_time_of(_nearest_folder(path)))  # it may have been deleted
+    return max(times)
+
+
+def _last_change_below(folder: str) -> int:
+    """When a file has appeared or vanished last in a folder and below."""
+    return max(_time_of(path) for path in walk_folders(folder))
+
+
+def _time_of(path: str) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
 
 
 def _tree_stamp(folder: str) -> Stamp:

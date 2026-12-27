@@ -796,14 +796,19 @@ class TheLoop(ServerCase):
         self.assertTrue(running.wait(0))
 
     def test_interrupted_before_it_began(self):
+        is_busy, free = threading.Event(), threading.Event()
+
         async def busy():
-            time.sleep(0.05)
+            is_busy.set()
+            free.wait(5)
 
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             self.coroutines.start(busy())
+            is_busy.wait(5)  # so that nothing else can begin
             running = self.coroutines.start(self.patient())
             running.interrupt()
+            free.set()
             with self.assertRaises(RequestCancelled):
                 running.result()
         self.assertFalse(self.begun.is_set())

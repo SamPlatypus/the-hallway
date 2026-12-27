@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import re
 
+from ..registry.references import look_up
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -160,11 +162,8 @@ class Rules:
         known = self._references.get(address)
         if known is not None:
             return known
-        target = root
-        for step in address.removeprefix("#").strip("/").split("/"):
-            key = step.replace("~1", "/").replace("~0", "~")
-            target = target.get(key) if isinstance(target, dict) else None
-        if not address.startswith("#/") or target is None:
+        target = look_up(address, root)
+        if target is None:
             return "value"
         name = self.add(address.rpartition("/")[2], "")
         self._references[address] = name

@@ -182,6 +182,8 @@ class Plug:
         self._told: set[str] = set()
         self._telling = threading.Lock()
         self._must_close = False
+        #: It has offered something new while it was not open yet.
+        self._must_publish = False
         self._is_unplugged = False
         self._opening: _Opening | None = None
         #: Guards the fields. The other one is held while it is opened or closed.
@@ -344,8 +346,11 @@ class Plug:
 
     def changed(self) -> None:
         """It has added or removed something. While it is being opened, that can wait."""
-        if self.is_open:
-            self.publish()
+        with self._lock:
+            self._must_publish = not self.is_open
+            if self._must_publish:
+                return
+        self.publish()
 
     # -- being used --------------------------------------------------------
 
@@ -413,24 +418,38 @@ class Plug:
             try:
                 if self._opens:
                     self.manager.finish(connector.open(), connector._end)
-                    self.is_unknown = False
+                    self.is_unknown = self._must_publish = False
                     self.publish()
             except BaseException as exc:
                 problem = _explain(exc)
                 self._close_quietly()
-            with self._lock:
-                self._must_close = False
-                self._opening = None
-                self.is_open = not problem
-                self._told = set()
-                self._last_used = self._opened = time.monotonic()
+            while not self._settle(problem):
+                try:
+                    self.publish()
+                except HallwayError as exc:
+                    connector.log.warning("it offers something that cannot be used: %s", exc)
         if not (problem and connector._end.cancelled):  # then nobody wants to know
             self.report(problem)
         opening.finish(problem)
-        for uri in self.followed if self.is_open else ():
-            self.updated(uri)  # nobody has looked at it in the meantime
         self._tell()
         self.manager.look_after()
+
+    def _settle(self, problem: str) -> bool:
+        """From now on it is open, or it is not.
+
+        Returns False if that has to wait, because another thread of it was faster, and it
+        offers something new already.
+        """
+        with self._lock:
+            if self._must_publish and not problem:
+                self._must_publish = False
+                return False
+            self._must_close = False
+            self._opening = None
+            self.is_open = not problem
+            self._told = set()
+            self._last_used = self._opened = time.monotonic()
+            return True
 
     def report(self, problem: str) -> None:
         """Remember what is wrong. An empty text says that it works again."""
@@ -479,7 +498,11 @@ class Plug:
                     self.manager.finish(self.connector.follow(set(wanted)), self.connector._end)
                 except Exception as exc:
                     self.connector.log.warning("nobody hears about changes: %s", _explain(exc))
-                self._told = wanted
+                new, self._told = wanted - self._told, wanted
+                for uri in new:
+                    # It may have changed after the client has subscribed, but before the
+                    # connector has begun to look, or while there was no connection.
+                    self.updated(uri)
 
     def _close_quietly(self) -> None:
         if not self._closes:

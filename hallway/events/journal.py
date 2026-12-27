@@ -261,18 +261,18 @@ class EventLog(Storage):
         )
         return {row[0]: dict(zip(columns[1:], row[1:], strict=True)) for row in rows}
 
-    def add_handler(self, name: str, seen: int, *, replace: bool = False) -> int:
+    def add_handler(self, name: str, seen: int, least: int = 0) -> int:
         """Remember a handler. Returns the last event that it has dealt with.
 
-        For a new one that is ``seen``, and with ``replace`` also for others.
+        For a new one that is ``seen``. For one that is known already, nothing changes,
+        except that it does not get anything any more up to the event ``least``.
         """
-        conflict = "UPDATE SET seen = excluded.seen" if replace else "NOTHING"
 
         def action(db: sqlite3.Connection) -> int:
             db.execute(
                 "INSERT INTO handlers (name, seen, runs) VALUES (?, ?, 0) "
-                f"ON CONFLICT (name) DO {conflict}",
-                (name, seen),
+                "ON CONFLICT (name) DO UPDATE SET seen = ? WHERE seen < ?",
+                (name, max(seen, least), least, least),
             )
             row = db.execute("SELECT seen FROM handlers WHERE name = ?", (name,)).fetchone()
             return int(row[0])

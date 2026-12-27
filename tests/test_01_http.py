@@ -7,10 +7,11 @@ import random
 import threading
 import time
 import unittest
+import unittest.mock
 
 from hallway import ConfigError, RpcError
-from hallway.client import Client, ClientError
-from hallway.client.http_link import EventStream, encode_header_value
+from hallway.client import Client, ClientError, http_link
+from hallway.client.http_link import EventStream, HttpLink, encode_header_value
 from hallway.errors import TransportError
 from hallway.protocol import jsonrpc
 from hallway.transport import http1
@@ -1048,6 +1049,94 @@ class HttpClientErrors(HttpCase):
             reactor.run_and_wait(lambda: [c.channel.close() for c in list(self.transport._clients)])
             with self.assertRaises(ClientError):
                 result()
+
+
+class EndingConnections(ServerCase):
+    """Whatever the other side does, nothing stays open and nobody waits forever."""
+
+    def setUp(self):
+        super().setUp()
+        self.gone = gone = threading.Event()
+        ending = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if "id" in message:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"jsonrpc": "2.0", "method": "x"}\n\n')
+                    self.connection.recv(1)  # returns when the client has hung up
+                    gone.set()
+                ending.wait(10)
+
+            def do_DELETE(self):
+                ending.wait(10)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(ending.set)
+        in_thread(server.serve_forever, 0.02)
+        self.url = f"http://127.0.0.1:{server.server_port}/mcp"
+
+    def link(self, **options):
+        link = HttpLink(self.url, **options)
+        self.heard = []
+        link.on_message = self.heard.append
+        link.on_closed = lambda reason: None
+        self.addCleanup(link.close)
+        return link
+
+    def send(self, link, **message):
+        message = {"jsonrpc": "2.0", "method": "x/run", **message}
+        link.send(json.dumps(message).encode(), message)
+
+    def test_a_stream_at_the_end_of_a_connection(self):
+        """Then the socket belongs to the response, and not to the connection any more."""
+        for end in (lambda link: link.cancel(1), HttpLink.close):
+            self.gone.clear()
+            link = self.link()
+            self.send(link, id=1)
+            wait_until(lambda: self.heard)
+            end(link)
+            self.assertTrue(self.gone.wait(5))
+            wait_until(lambda link=link: not link._open)
+
+    def test_closed_while_connecting(self):
+        connect = HttpLink._connect
+
+        def late(link):
+            connection = connect(link)
+            link._session_id = None
+            link.close()  # by another thread
+            return connection
+
+        with unittest.mock.patch.object(HttpLink, "_connect", late):
+            link = self.link()
+            with self.assertRaisesRegex(TransportError, "closed"):
+                self.send(link, id=1)
+            self.assertEqual(link._open, {})
+            link = self.link()
+            with self.assertRaisesRegex(TransportError, "closed"), link._get(EventStream()):
+                self.fail("it is closed")
+            self.assertEqual(link._open, {})
+
+    def test_a_server_that_does_not_answer(self):
+        started = time.monotonic()
+        link = self.link(connect_seconds=0.1)
+        self.send(link)  # nobody waits for the answer to a notification
+        link._session_id = "x"
+        with unittest.mock.patch.object(http_link, "_BYE_SECONDS", 0.1):
+            link.close()
+        self.assertLess(time.monotonic() - started, 5)
 
 
 if __name__ == "__main__":

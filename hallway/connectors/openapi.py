@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 from ..errors import ToolError
+from ..registry.references import follow
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -137,15 +138,8 @@ class _Reader:
 
     def _look_up(self, value: Any) -> Any:
         """Follow a reference to another part of the document."""
-        for _ in range(_MAX_DEPTH):
-            reference = value.get("$ref") if isinstance(value, dict) else None
-            if not isinstance(reference, str) or not reference.startswith("#/"):
-                break
-            value = self._document
-            for step in reference[2:].split("/"):
-                name = step.replace("~1", "/").replace("~0", "~")
-                value = value.get(name) if isinstance(value, dict) else None
-        return value if value is not None else {}
+        found = follow(value, self._document)
+        return {} if found is None else found
 
     def _simple(self, schema: Any, depth: int) -> Object:
         """The schema without references, and in the dialect that everybody knows today."""

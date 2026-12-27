@@ -35,7 +35,7 @@ $ curl -H "Authorization: Bearer $(hallway token)" localhost:8765/api/tools/add_
 | `GET /api/read?uri=notes/todo.md` | The content of one, by its name or its address. The answer is the file itself, not JSON |
 | `GET /api/prompts`, `POST /api/prompts/NAME` | The [prompts](05-prompts.md), and one that is filled in |
 | `POST /api/events/NAME`, `GET /api/events` | Sends [events](07-events.md), and waits for some |
-| `GET /openapi.json` | All tools as an OpenAPI document |
+| `GET /openapi.json` | All tools as an OpenAPI 3.1 document |
 
 The answer of a tool has its `text`, and `data` if the tool has structured data. Anything else,
 such as a picture, is in `content`, in the form of MCP. If something does not work, the status
@@ -319,7 +319,8 @@ who have the password.
 
 ## Tests
 
-`test_07_api` covers all addresses, passwords, web pages, OpenAPI (with a check that its schemas
-are right), events and `/v1`. `test_07_aio` covers `async` functions in applications, connectors
-and plugins, cancelling, time limits, the end of the loop, and that nothing is imported that is
-not needed.
+`test_07_api` covers the addresses, passwords, web pages, OpenAPI (also that what goes in and
+comes out fits its schemas) and `/v1`. The addresses for events are in `test_07_events`.
+`test_07_aio` covers `async` functions in applications, connectors, plugins and clients,
+cancelling, time limits and the end of the loop. That `asyncio` is only imported if somebody needs
+it is a part of `test_01_stdio`.

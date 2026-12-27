@@ -10,6 +10,8 @@ Changes are ranked like in semantic versioning:
 
 from __future__ import annotations
 
+from .references import look_up
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
@@ -163,15 +165,9 @@ class _Comparison:
         for _ in range(10):
             if not isinstance(schema, dict) or set(schema) - _ANNOTATIONS != {"$ref"}:
                 break
-            reference = schema["$ref"]
-            if not reference.startswith("#/"):
+            target = look_up(schema["$ref"], root)
+            if target is None:
                 break
-            target = root
-            for step in reference[2:].split("/"):
-                key = step.replace("~1", "/").replace("~0", "~")
-                if not isinstance(target, dict) or key not in target:
-                    return schema
-                target = target[key]
             schema = target
         return schema
 

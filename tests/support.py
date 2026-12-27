@@ -289,6 +289,17 @@ def pretend_programs(case, **scripts):
     return folder
 
 
+def age(folder):
+    """Let everything in a folder be old, so that it is no news for who begins to listen."""
+    paths = [
+        os.path.join(where, name)
+        for where, folders, files in os.walk(folder)
+        for name in (*folders, *files)
+    ]
+    for path in (*paths, folder):
+        os.utime(path, (1_700_000_000, 1_700_000_000), follow_symlinks=False)
+
+
 def free_port():
     """A port on which nothing else listens at the moment."""
     with socket.create_server(("127.0.0.1", 0)) as server:

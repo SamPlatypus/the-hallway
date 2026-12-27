@@ -72,6 +72,9 @@ class Governor:
         self._lock = threading.Lock()
         self._next_look = 0.0
         self._is_asking = False
+        #: Whether energy and memory are saved, as far as others have been told.
+        self._told = (False, False)
+        self._is_telling = False
 
     # -- as a part of a server --------------------------------------------
 
@@ -107,10 +110,10 @@ class Governor:
         if now < self._next_look:
             return
         self._next_look = now + LOOK_SECONDS
-        battery, age = facts.known_battery()
+        _, age = facts.known_battery()
         if age > BATTERY_SECONDS:
             self._ask()
-        self._judge(battery)
+        self._judge()
 
     def _ask(self) -> None:
         """Have another thread ask for the battery."""
@@ -124,30 +127,46 @@ class Governor:
 
     def _answer(self) -> None:
         try:
-            battery = facts.battery(BATTERY_SECONDS)
+            facts.battery(BATTERY_SECONDS)
         finally:
             self._is_asking = False
-        self._judge(battery)
+        self._judge()
 
-    def _judge(self, battery: dict[str, Any]) -> None:
+    def _judge(self) -> None:
         memory = facts.memory()
         with self._lock:
+            # The latest answer, which another thread may have got just now.
+            battery, _ = facts.known_battery()
             before = bool(self.saving), bool(self.tight)
             self.saving = self._why_saving(battery, before[0])
             self.tight = self._why_tight(memory, before[1])
-            now = bool(self.saving), bool(self.tight)
-            if now == before:
+            if (bool(self.saving), bool(self.tight)) != before:
+                self._adjust()
+            if self._is_telling or not self._has_news():
                 return
-            self._adjust()
-        reasons = [reason for reason in (self.saving, self.tight) if reason]
+            self._is_telling = True
+        self._tell()
+
+    def _has_news(self) -> bool:
+        return (bool(self.saving), bool(self.tight)) != self._told
+
+    def _tell(self) -> None:
+        """Tell others about the state. One thread at a time, so that the last one counts."""
         what = {(True, False): "energy", (False, True): "memory", (True, True): "energy and memory"}
-        if reasons:
-            _log.info("saving %s: %s", what[now], ", ".join(reasons))
-        else:
-            _log.info("there is enough of everything again")
-        if self._server is not None:
-            data = {"saving": self.saving or None, "tight": self.tight or None}
-            self._server.emit("power", data)
+        while True:
+            with self._lock:
+                if not self._has_news():
+                    self._is_telling = False
+                    return
+                saving, tight = self.saving, self.tight
+                self._told = now = bool(saving), bool(tight)
+            if any(now):
+                reasons = ", ".join(reason for reason in (saving, tight) if reason)
+                _log.info("saving %s: %s", what[now], reasons)
+            else:
+                _log.info("there is enough of everything again")
+            if self._server is not None:
+                self._server.emit("power", {"saving": saving or None, "tight": tight or None})
 
     def _why_saving(self, battery: dict[str, Any], already: bool) -> str:
         margin = _MARGIN if already else 0

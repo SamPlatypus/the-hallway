@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 from .. import log
 from ..errors import LifecycleError, RpcError
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
 
 _log = log.get("registry")
 
+#: Before the names of what the user has switched off. The value is true, or the
+#: time since when it is on again.
 _DISABLED = "disabled/"
 #: When to try again if the server is too busy to look at a changed file.
 _RETRY_SECONDS = 1.0
@@ -156,6 +159,7 @@ class Registry:
         self._refresh_again = False
         self._sources: dict[str, Source] = {}
         self._disabled: frozenset[str] = frozenset()
+        self._enabled: dict[str, float] = {}
         self._catalog: dict[str, dict[str, Entry]] = {kind: {} for kind in KINDS}
         self._hidden: list[Entry] = []
         self._observers: list[Callable[[set[str]], object]] = []
@@ -174,7 +178,7 @@ class Registry:
             if not self._is_open:
                 self.store.open()
                 self._is_open = True
-                self._disabled = frozenset(self.store.settings(_DISABLED))
+                self._read_switches()
 
     def close(self) -> None:
         """Close the file. What was published stays, and it can be reopened."""
@@ -503,17 +507,33 @@ class Registry:
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind!r}")
         self.open()
-        self.store.set_setting(f"{_DISABLED}{kind}/{key}", None if enabled else True)
+        name = f"{kind}/{key}"
+        was_enabled = self.store.settings(_DISABLED).get(name) is not True
+        if enabled != was_enabled:
+            self.store.set_setting(_DISABLED + name, time.time() if enabled else True)
         self._reload_settings()
 
     def is_enabled(self, kind: str, key: str) -> bool:
         return f"{kind}/{key}" not in self._disabled
 
+    def switched_off(self, kind: str) -> list[str]:
+        """The names of all definitions of one kind that the user has switched off."""
+        return [name[len(kind) + 1 :] for name in self._disabled if name.startswith(f"{kind}/")]
+
+    def enabled_since(self, kind: str, key: str) -> float:
+        """When it was switched on again. 0 if it was never off."""
+        return self._enabled.get(f"{kind}/{key}", 0.0)
+
     def _reload_settings(self) -> None:
         with self._lock:
-            self._disabled = frozenset(self.store.settings(_DISABLED))
+            self._read_switches()
             changed = self._rebuild()
         self._announce(changed)
+
+    def _read_switches(self) -> None:
+        switches = self.store.settings(_DISABLED)
+        self._disabled = frozenset(name for name, value in switches.items() if value is True)
+        self._enabled = {name: value for name, value in switches.items() if value is not True}
 
 
 def make_cursor(label: str, position: str) -> str:

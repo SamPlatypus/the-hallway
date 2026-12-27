@@ -148,17 +148,18 @@ class Folders(TriggerCase):
             self.assertEqual(app.connectors.problems(), {})
 
     def test_two_servers_of_one_home(self):
-        """Only one of them reports what is new."""
-        self.watch()
+        """Only one of them reports what is new, and both hear about it."""
+        app = self.watch()
         other = self.app(start=False, home=self.home)
         other.events.listen(lambda event: self.seen.append((event.name, event.data)), "scans.*")
         other.connectors.plug("scans", Folder, path=self.place, every=0.2)
         other.start()
         time.sleep(0.2)
         self.write("a.pdf")
-        self.next()
+        self.next(2)
         time.sleep(0.4)
         self.assertEqual(self.seen, [])
+        self.assertEqual(len(app.events.log.recent("scans.*")), 1)
 
     def test_what_cannot_be_watched(self):
         app = self.app()

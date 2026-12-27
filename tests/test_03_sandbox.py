@@ -866,15 +866,15 @@ class Pool(PluginCase):
 
     def test_waiting_for_a_free_place(self):
         self.write_many(2)
-        client = self.client(self.start(max_processes=1, start_seconds=1.5))
+        client = self.client(self.start(max_processes=1))
         slow = in_thread(client.call_tool, "t0", {"seconds": 0.5})
         wait_until(lambda: any(s["busy"] for s in self.sandbox.status()), what="the call")
         self.assertFalse(client.call_tool("t1")["isError"])
         self.assertFalse(slow()["isError"])
-        self.sandbox.limits.start_seconds = 0.1
         slow = in_thread(client.call_tool, "t0", {"seconds": 1})
         wait_until(lambda: any(s["busy"] for s in self.sandbox.status()), what="the call")
-        self.assertFails(client.call_tool("t1"), "too many other plugins are busy")
+        with mock.patch.object(self.sandbox.limits, "start_seconds", 0.1):
+            self.assertFails(client.call_tool("t1"), "too many other plugins are busy")
         self.write("p2.py", "@tool\ndef t2(): pass")
         self.assertIn("t2", self.names())  # loading is possible all the same
         slow()

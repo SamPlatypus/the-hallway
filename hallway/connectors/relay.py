@@ -73,7 +73,7 @@ class Relay:
             errand = _Errand(self, client, method, params, self._seconds)
             with self._lock:
                 self._errands.add(errand)
-            errand.start()
+            errand.start(request)
         try:
             return errand.wait_for(request)
         except InputRequired:
@@ -231,7 +231,8 @@ class _Errand:
         self._result: Object | None = None
         self._error: BaseException | None = None
 
-    def start(self) -> None:
+    def start(self, request: RequestContext) -> None:
+        self._request = request  # it may make progress before anybody waits
         threading.Thread(target=self._run, name="hallway-errand", daemon=True).start()
 
     def _run(self) -> None:

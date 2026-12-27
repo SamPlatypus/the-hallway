@@ -224,6 +224,59 @@ class PassingOn(ServersCase):
     def test_legacy_and_legacy(self):
         self.check("legacy", "legacy")
 
+    def test_progress_before_anybody_waits(self):
+        app, _ = self.plugged(protocol="legacy")
+        wait_for = relay._Errand.wait_for
+        steps = []
+
+        def late(errand, request):
+            time.sleep(0.2)
+            return wait_for(errand, request)
+
+        client = self.ask(app, on_elicit=elicit)
+        with mock.patch.object(relay._Errand, "wait_for", late):
+            client.call_tool(
+                "other_slow", {"seconds": 0.05}, on_progress=lambda *what: steps.append(what[0])
+            )
+        self.assertEqual(steps[0], 1)
+
+    def test_what_changes_while_it_is_opened(self):
+        """Its lists are read again, whether it reports changes by itself or not."""
+        listing = McpServer._listing
+        for protocol in ("auto", "legacy"):
+            grown = []
+
+            def slowly(server, client, grown=grown):
+                found = listing(server, client)
+                if not grown:
+                    grown.append(client.call_tool("grow", {}))
+                return found
+
+            app = self.app()
+            with self.subTest(protocol), mock.patch.object(McpServer, "_listing", slowly):
+                app.connectors.plug("other", {"command": self.command, "protocol": protocol})
+                client = self.ask(app)
+                wait_until(lambda: "other_extra" in self.names(client), what="the new tool")
+            app.stop()
+
+    def test_a_change_after_every_look(self):
+        """Some servers are made like that. They must not keep the phone busy."""
+        looks = []
+
+        def listing(server, _):
+            looks.append(time.monotonic())
+            server._notified("notifications/tools/list_changed", {})
+            return []
+
+        with (
+            mock.patch.object(McpServer, "_listing", listing),
+            mock.patch("hallway.connectors.mcp._RENEW_SECONDS", 0.2),
+        ):
+            app, _ = self.plugged()
+            time.sleep(0.7)
+            app.stop()
+        self.assertIn(len(looks), range(3, 7))
+
     def test_a_client_that_cannot_be_asked(self):
         for theirs in ("auto", "legacy"):
             with self.subTest(theirs):
@@ -427,6 +480,8 @@ class Circles(ServersCase):
         app.server.add_transport(UnixTransport(path))
         app.connectors.plug("me", {"socket": path})
         app.start()
+        # The first attempt may have been made before there was a socket.
+        wait_until(lambda: app.connectors.status()["me"]["state"] == "failed")
         with self.assertRaisesRegex(Exception, "that is this server itself"):
             app.connectors.refresh("me")
         self.assertEqual(self.names(self.ask(app)), [])

@@ -319,7 +319,8 @@ class _Examination:
             return
         name = f"The language model {about['name']}" if about["name"] else "A language model"
         room = f", with room for {about['context']} tokens" if "context" in about else ""
-        yield Finding(OK, f"{name} answers at {model.origin}{room}")
+        rests = ", and rests until the next question" if about.get("asleep") else ""
+        yield Finding(OK, f"{name} answers at {model.origin}{room}{rests}")
         if about.get("tools") is False:
             yield Finding(
                 NOTE,

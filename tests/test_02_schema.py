@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from typing import ClassVar
 
+from hallway.registry.references import follow, look_up
 from hallway.registry.schema import DIALECT_07, DIALECT_2020, Schema, SchemaError
 
 SEARCH = {
@@ -242,6 +244,48 @@ class Structure(unittest.TestCase):
         self.assertIn("too large", str(Schema(bomb).problems(value)[0]))
         endless = {"$defs": {"x": {"$ref": "#/$defs/x"}}, "$ref": "#/$defs/x"}
         self.assertFalse(Schema(endless).is_valid(1))
+
+
+class References(unittest.TestCase):
+    DOCUMENT: ClassVar = {
+        "$defs": {
+            "a": {"type": "string"},
+            "b/c ~": {"$ref": "#/$defs/a"},
+            "me": {"$ref": "#/$defs/me"},
+        },
+        "anyOf": [{"const": 1}, {"$ref": "#/$defs/b~1c%20~0"}],
+        "nothing": None,
+    }
+
+    def test_look_up(self):
+        for reference, expected in (
+            ("#", self.DOCUMENT),
+            ("#/$defs/a", {"type": "string"}),
+            ("#/$defs/b~1c%20~0", {"$ref": "#/$defs/a"}),
+            ("#/anyOf/0/const", 1),
+            ("#/anyOf/2", None),
+            ("#/anyOf/-1", None),
+            ("#/anyOf/x", None),
+            ("#/$defs/no/more", None),
+            ("#/$defs/a/type/x", None),
+            ("#anchor", None),
+            ("https://example.org/#/$defs/a", None),
+            ("$defs/a", None),
+            (5, None),
+        ):
+            with self.subTest(reference):
+                self.assertEqual(look_up(reference, self.DOCUMENT), expected)
+
+    def test_follow(self):
+        for schema, expected in (
+            ({"type": "null"}, {"type": "null"}),
+            (True, True),
+            ({"$ref": "#/anyOf/1"}, {"type": "string"}),  # two more on the way
+            ({"$ref": "#/$defs/me"}, None),
+            ({"$ref": "#/$defs/no"}, None),
+        ):
+            with self.subTest(schema):
+                self.assertEqual(follow(schema, self.DOCUMENT), expected)
 
 
 @unittest.skipUnless(os.environ.get("JSON_SCHEMA_SUITE"), "JSON_SCHEMA_SUITE is not set")

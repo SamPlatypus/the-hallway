@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import re
 
+from ..registry.references import follow
+
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
@@ -45,13 +47,9 @@ def repair(arguments: Object, schema: Object) -> Object:
 
 
 def _fix(value: Any, schema: Any, root: Object, depth: int) -> Any:
+    schema = follow(schema, root)
     if not isinstance(schema, dict) or depth > _MAX_DEPTH:
         return value
-    reference = schema.get("$ref")
-    if isinstance(reference, str) and reference.startswith("#/$defs/"):
-        definitions = root.get("$defs")
-        target = definitions.get(reference[8:]) if isinstance(definitions, dict) else None
-        return _fix(value, target, root, depth + 1)
     if isinstance(schema.get("enum"), list):
         return _choose(value, schema["enum"])
     types = types_of(schema)
@@ -78,7 +76,7 @@ def _fix_object(value: Object, schema: Object, root: Object, depth: int) -> Obje
             similar = by_plain_name.get(_plain(name), [])
             if len(similar) == 1 and similar[0] not in value:
                 name = similar[0]
-        wanted = properties.get(name)
+        wanted = follow(properties.get(name), root)
         if name not in required and _is_empty(item, wanted):
             continue  # the model wants to say that there is nothing
         fixed[name] = _fix(item, wanted, root, depth + 1)

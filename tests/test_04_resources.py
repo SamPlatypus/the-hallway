@@ -35,7 +35,7 @@ from hallway.resources import updates
 from hallway.resources.resource import MAX_LISTED, FunctionResource
 from hallway.testing import FakeContext, read
 
-from .support import ServerCase, wait_until
+from .support import ServerCase, age, wait_until
 
 NOTES = {"shopping": "milk", "übung 1": "x", "a/b": "slash"}
 
@@ -529,6 +529,7 @@ class Updates(AppCase):
         self.folder = self.tempdir()
         self.path = os.path.join(self.folder, "a.txt")
         self.write("one")
+        age(self.folder)
         app = self.app()
 
         @app.resource(
@@ -545,6 +546,49 @@ class Updates(AppCase):
     def write(self, text, name="a.txt"):
         with open(os.path.join(self.folder, name), "w", encoding="utf-8") as file:
             file.write(text)
+
+    def test_a_change_before_the_first_look(self):
+        """A client can be told that it hears about changes, before anybody has looked."""
+        updated, listed = "notifications/resources/updated", "notifications/resources/list_changed"
+        for change, expected in (
+            (lambda: self.write("two"), [updated]),
+            (lambda: os.unlink(self.path), [updated, listed]),
+            (lambda: self.write("new", "b.txt"), [listed]),
+            (lambda: None, []),
+        ):
+            app = self.watched_app()
+            noticing = app.resources._updates
+            follow = noticing._follow
+
+            def late(change=change, follow=follow):
+                change()
+                follow()
+
+            with (
+                self.subTest(expected),
+                mock.patch.object(noticing, "_follow", late),
+                self.ask(app).listen(uris=["n://a"], resources=True) as changes,
+            ):
+                wait_until(lambda noticing=noticing: noticing._watcher is not None)
+                found = [changes.get(5)[0] for _ in expected]
+                self.assertEqual(sorted(found, reverse=True), expected)
+                self.assertIsNone(changes.get(0.2))
+            app.stop()
+
+    def test_how_exact_the_times_of_files_are(self):
+        app = self.watched_app()
+        client = self.ask(app)
+        now = time.time()
+        os.utime(self.path, (now - 1, now - 1))
+        for shared, expected in ((False, None), (True, "n://a")):
+            with (
+                self.subTest(shared),
+                mock.patch.object(updates, "is_shared", lambda _, shared=shared: shared),
+                client.listen(uris=["n://a"]) as changes,
+            ):
+                found = changes.get(5 if expected else 0.2)
+                self.assertEqual(found and found[1]["uri"], expected)
+            wait_until(lambda: not app.resources._updates._known)
 
     def test_a_file_changes(self):
         app = self.watched_app()
@@ -633,6 +677,7 @@ class Updates(AppCase):
                 wait_until(lambda: "n://b" in noticing._known)
                 mock.patch.stopall()
                 self.assertIsNone(changes.get(0.2))
+        age(self.folder)
         with client.listen(uris=["n://a"], resources=True) as changes:
             wait_until(lambda: "n://a" in noticing._known and noticing._trees)
             with mock.patch.object(noticing, "_something_changed"):

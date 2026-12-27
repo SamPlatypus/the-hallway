@@ -363,8 +363,9 @@ class OfficialServer(ConnectorCase):
         self.assertEqual(client.complete(ref, "name", "a"), ["ada", "alan"])
         if not is_legacy:
             with client.listen(uris=["state://n"]) as changes:
-                self.text(client, "sdk_bump")
-                self.assertEqual(changes.get(timeout=5)[1]["uri"], "state://n")
+                for _ in range(2):  # the first one says that the server has been asked, too
+                    self.assertEqual(changes.get(timeout=5)[1]["uri"], "state://n")
+                    self.text(client, "sdk_bump")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 """Stage 7: what other apps can do without MCP."""
 
+from __future__ import annotations
+
 import contextlib
 import http.client
 import json
@@ -7,6 +9,7 @@ import os
 import threading
 import time
 import unittest
+from dataclasses import dataclass, field
 from unittest import mock
 from urllib.parse import quote
 
@@ -15,12 +18,19 @@ from hallway.chat.approval import ALWAYS, NO, YES, Approval, is_harmless
 from hallway.chat.form import Call, write_call
 from hallway.device import question, termux
 from hallway.errors import RequestCancelled, ToolError
+from hallway.registry.schema import Schema
 from hallway.server.cancel import CancelToken
-from hallway.transport.rest import reply
+from hallway.transport.rest import adapt, reply
 from tests.support import pretend_programs, wait_until
 from tests.test_07_chat import AgentCase
 
 TOKEN = "correct-horse-battery"
+
+
+@dataclass
+class Branch:
+    name: str
+    parts: list[Branch] = field(default_factory=list)
 
 
 class Response:
@@ -284,9 +294,9 @@ class Rest(ApiCase):
         self.assertEqual([t["name"] for t in found], [f"tool_{n:03}" for n in range(230)])
 
     def test_openapi(self):
-        def tree(node: dict, depth: int = 1) -> dict:
+        def tree(node: Branch, depth: int = 1, other: Branch | None = None) -> list[Branch]:
             """Grows."""
-            return {}
+            return [node]
 
         app = self.serve()
         app.tools.add(tree)
@@ -295,9 +305,63 @@ class Rest(ApiCase):
         self.assertEqual(document["servers"], [{"url": f"http://127.0.0.1:{self.transport.port}"}])
         operation = document["paths"]["/api/tools/tree"]["post"]
         self.assertEqual((operation["operationId"], operation["description"]), ("tree", "Grows."))
-        schema = operation["requestBody"]["content"]["application/json"]["schema"]
-        self.assertEqual(schema["required"], ["node"])
         self.assertEqual(document["security"], [{"token": []}])
+        # What is sent and what comes back fits the schemas. Their references are looked up in
+        # the whole document, the way other programs do it.
+        [body, answer] = (
+            Schema({**part["content"]["application/json"]["schema"], **document})
+            for part in (operation["requestBody"], operation["responses"]["200"])
+        )
+        sent = {"node": {"name": "a", "parts": [{"name": "b"}]}, "depth": 2}
+        self.assertEqual(body.problems(sent), [])
+        for wrong in ({}, {"node": {"name": "a", "parts": [{"nam": "b"}]}}, {**sent, "x": 1}):
+            self.assertFalse(body.is_valid(wrong), wrong)
+        for more in ({}, {"other": None}):
+            found = self.request("POST", "/api/tools/tree", {**sent, **more}).json
+            self.assertEqual(found["data"][0]["parts"][0]["name"], "b")
+            self.assertEqual(answer.problems(found), [])
+        self.assertFalse(answer.is_valid({"data": [{"name": "a", "parts": [{}]}]}))
+
+    def test_schemas_of_others(self):
+        """Other servers have other ways to write them."""
+        shared = {"x.b": {}}
+        schema = {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$id": "https://example.org/x",
+            "type": "object",
+            "properties": {
+                "definitions": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "a": {"$ref": "#/definitions/a%20b~1c", "description": "One"},
+                "b": {"$ref": "#/properties/definitions/anyOf/0"},
+                "me": {"type": "array", "items": {"$ref": "#"}},
+                "lost": {"$ref": "#/definitions/no", "description": "Two"},
+                "away": {"$ref": "https://example.org/other"},
+                "$ref": {"type": "string", "default": {"$ref": "#/no"}},
+            },
+            "definitions": {"a b/c": {"const": 1}, "unused": {"const": 2}},
+        }
+        found = adapt(schema, "x", shared)
+        self.assertEqual(
+            found["properties"],
+            {
+                "definitions": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "a": {"$ref": "#/components/schemas/x.a_20b_1c", "description": "One"},
+                "b": {"$ref": "#/components/schemas/x.0"},
+                "me": {"type": "array", "items": {"$ref": "#/components/schemas/x"}},
+                "lost": {"description": "Two"},
+                "away": {},
+                "$ref": {"type": "string", "default": {"$ref": "#/no"}},
+            },
+        )
+        self.assertEqual(list(found), ["type", "properties"])
+        self.assertEqual(shared["x"], found)
+        self.assertEqual(shared["x.a_20b_1c"], {"const": 1})
+        self.assertEqual(shared["x.0"], {"type": "string"})
+        self.assertEqual(set(shared), {"x", "x.b", "x.0", "x.a_20b_1c"})
+        # Two tools may have the same names for different things.
+        schema = {"$ref": "#/$defs/b", "$defs": {"b": {"type": "null"}}}
+        self.assertEqual(adapt(schema, "x", shared), {"$ref": "#/components/schemas/x.b_2"})
+        self.assertEqual((shared["x.b"], shared["x.b_2"]), ({}, {"type": "null"}))
 
     def test_hanging_up_ends_the_tool(self):
         started, ended = threading.Event(), threading.Event()

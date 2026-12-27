@@ -48,9 +48,9 @@ class ModelFile:
     def __init__(self, path: str) -> None:
         self.path = path
         try:
-            self.size = os.path.getsize(path)
+            self.size = size_of(path)
             with open(path, "rb") as file:
-                facts, table = _read(file.fileno(), self.size)
+                facts, table = _read(file.fileno(), os.path.getsize(path))
         except (OSError, ValueError, struct.error) as exc:
             raise ToolError(f"{path} cannot be read as a language model: {exc}") from exc
         #: How many bytes can stay in the file, because hardly any of them are needed at a
@@ -190,8 +190,9 @@ _FOLDERS = (
     ("downloads:", 2),
     ("documents:", 2),
 )
-#: Further parts of a model, and what lets a model see.
-_NOT_FIRST = "-of-"
+#: A large model can come in several files, such as ``big-00001-of-00003.gguf``.
+_FIRST, _ANY = "-00001-of-", "-of-"
+#: What lets a model see.
 _EYES = "mmproj"
 
 
@@ -215,6 +216,20 @@ def find_models() -> list[str]:
     return list(found)
 
 
+def size_of(path: str) -> int:
+    """How many bytes a model has in all of its files."""
+    size = os.path.getsize(path)
+    start, _, end = path.rpartition(_FIRST)
+    count = end.partition(".")[0]
+    if start and count.isdecimal():
+        for number in range(2, int(count) + 1):
+            try:
+                size += os.path.getsize(f"{start}-{number:05}{_ANY}{end}")
+            except OSError:
+                break  # llama-server says best what is missing
+    return size
+
+
 def _models_in(folder: str, depth: int) -> list[str]:
     try:
         with os.scandir(folder) as entries:
@@ -226,7 +241,7 @@ def _models_in(folder: str, depth: int) -> list[str]:
         name = item.name.lower()
         try:
             if name.endswith(".gguf") and item.is_file():
-                is_part = _NOT_FIRST in name and "-00001-of-" not in name
+                is_part = _ANY in name and _FIRST not in name
                 if _EYES not in name and not is_part:
                     found.append(item.path)
             elif depth > 1 and item.is_dir(follow_symlinks=False):

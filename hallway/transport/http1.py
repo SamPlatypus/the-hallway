@@ -185,7 +185,7 @@ class RequestParser:
             raise HttpError(505, "only HTTP/1.1 is supported")
         target = match[2].decode("ascii")
         if not target.startswith("/"):
-            # Absolute form, as sent to proxies: http://127.0.0.1:8642/mcp
+            # Absolute form, as sent to proxies: http://127.0.0.1:8765/mcp
             absolute = re.fullmatch(r"https?://[^/?#]+(/[^#]*)?", target, re.IGNORECASE)
             if absolute is None and target != "*":
                 raise HttpError(400, "malformed request target")

@@ -107,9 +107,8 @@ class Saving(PhoneCase):
         self.assertEqual(app.governor.saving, "")
         self.assertEqual(app.server.pool.heavy_limit, heavy)
         self.percent(20)
-        self.settle(app, lambda: app.governor.saving, "saving")
+        self.settle(app, lambda: app.server.pool.heavy_limit == 1, "saving")
         self.assertEqual(app.governor.saving, "the battery is at 20 %")
-        self.assertEqual(app.server.pool.heavy_limit, 1)
         self.assertLogged("saving energy: the battery is at 20 %", "info")
         started = time.monotonic()
         calls = [in_thread(client.call_tool, "nap") for _ in range(3)]
@@ -117,8 +116,8 @@ class Saving(PhoneCase):
             self.assertFalse(call()["isError"])
         self.assertGreater(time.monotonic() - started, 0.55)  # one after the other
         self.percent(20, charging=True)
-        self.settle(app, lambda: not app.governor.saving, "the end of saving")
-        self.assertEqual(app.server.pool.heavy_limit, heavy)
+        self.settle(app, lambda: app.server.pool.heavy_limit == heavy, "the end of saving")
+        self.assertEqual(app.governor.saving, "")
         self.assertLogged("there is enough of everything again")
 
     def test_it_does_not_change_all_the_time(self):
@@ -205,8 +204,9 @@ class Saving(PhoneCase):
         events = []
         self.percent(10)
         self.left(100)
-        app = self.app()
+        app = self.app(start=False)
         app.server.observe(lambda event, data: events.append(data) if event == "power" else None)
+        app.start()
         self.settle(app, lambda: events and events[-1]["saving"], "the event")
         self.assertEqual(events[-1]["saving"], "the battery is at 10 %")
         self.assertEqual(events[-1]["tight"], "only 100 MB of memory are available")
@@ -214,6 +214,39 @@ class Saving(PhoneCase):
         status = app.governor.status()
         self.assertEqual(status["battery"], self.battery)
         self.assertEqual(status["saving"], "the battery is at 10 %")
+
+    def test_two_threads_look_at_once(self):
+        """The slower one must not have the last word with old news."""
+        events = []
+        self.left(100)
+        app = self.app(start=False)
+
+        def listener(event, data):
+            if event == "power":
+                if not events and not self.battery:
+                    self.percent(10)
+                    facts.battery(0)
+                    in_thread(app.governor.look)()
+                events.append((bool(data["saving"]), bool(data["tight"])))
+
+        app.server.observe(listener)
+        app.start()
+        app.governor.look()
+        wait_until(lambda: len(events) == 2, what="both events")
+        self.assertEqual(events, [(False, True), (True, True)])
+
+    def test_the_latest_answer_counts(self):
+        """The phone may answer while another thread is still looking at something else."""
+        app = self.app()
+
+        def memory():
+            self.percent(10)
+            facts.battery(0)
+            return dict(self.memory)
+
+        with mock.patch.object(facts, "memory", memory):
+            app.governor.look()
+        self.assertEqual(app.governor.saving, "the battery is at 10 %")
 
     def test_shared_storage_is_looked_at_less_often(self):
         folder = self.tempdir()

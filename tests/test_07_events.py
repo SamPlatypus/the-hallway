@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from hallway import Context, Event, EventLog, Hallway, background, on, tool
+from hallway import Context, Event, EventLog, Hallway, Registry, background, on, tool
 from hallway.background.lock import Lock
 from hallway.errors import RpcError, ToolError
 from hallway.events import bus as buses
@@ -22,6 +22,7 @@ from hallway.events.handler import Handler
 from hallway.kit.item import items_of
 from hallway.protocol import jsonrpc
 from hallway.server import inner
+from hallway.server.connection import Connection
 from hallway.testing import FakeContext, handle, run
 
 from .support import ROOT, ServerCase, in_thread, python_command, wait_until
@@ -181,7 +182,9 @@ for event in EventLog({self.folder!r}).follow("lamp.*", seconds=10):
         found = first.handlers()["x"]
         self.assertLess(abs(found.pop("failed_at") - time.time()), 5)
         self.assertEqual(found, {"seen": 8, "runs": 2, "error": "no luck"})
-        self.assertEqual(first.add_handler("x", 9, replace=True), 9)
+        self.assertEqual(first.add_handler("x", 9, 7), 8)
+        self.assertEqual(first.add_handler("x", 0, 9), 9)
+        self.assertEqual(first.add_handler("y", 3, 4), 4)
 
 
 class Definitions(unittest.TestCase):
@@ -427,6 +430,95 @@ class Handlers(BusCase):
         self.dealt_with(app)
         self.assertEqual(found, [2])
 
+    def test_switched_on_by_another_program(self):
+        """Whatever happens after ``hallway enable`` counts, and nothing before."""
+        found = []
+
+        def mine(event):
+            found.append(event.id)
+
+        registry = Registry(os.path.join(self.base, "registry.db"))
+        self.addCleanup(registry.close)
+        app = self.app(start=False)
+        app.on("a", name="mine")(mine)
+        app.start()
+        log = self.outside()
+        for is_running in (True, False):  # the server, when it is switched on again
+            with self.subTest(is_running):
+                found.clear()
+                registry.set_enabled("handler", "mine", False)
+                log.emit("a")
+                self.dealt_with(app)
+                if not is_running:
+                    app.server.stop()
+                log.emit("a")
+                registry.set_enabled("handler", "mine", True)
+                registry.set_enabled("handler", "mine", True)  # once more changes nothing
+                expected = [log.emit("a").id, log.emit("a").id]
+                if not is_running:
+                    app.server.start()
+                wait_until(lambda: found[1:], what="both events")
+                self.dealt_with(app)
+                self.assertEqual(found, expected)
+
+    def test_switched_off_and_on_unnoticed(self):
+        """The registry looks as before, but there is something that must not get through."""
+        found = []
+        registry = Registry(os.path.join(self.base, "registry.db"))
+        self.addCleanup(registry.close)
+        app = self.app(start=False)
+        app.on("a", name="mine")(lambda event: found.append(event.id))
+        app.start()
+        log = self.outside()
+        is_held, may_go_on = threading.Event(), threading.Event()
+        app.events.listen(lambda event: is_held.set() or may_go_on.wait(20), "hold")
+        with self.subTest("while the server is busy"):
+            app.events.emit("hold")
+            self.assertTrue(is_held.wait(20))
+            registry.set_enabled("handler", "mine", False)
+            log.emit("a")
+            registry.set_enabled("handler", "mine", True)
+            expected = log.emit("a").id
+            may_go_on.set()
+            self.dealt_with(app)
+            self.assertEqual(found, [expected])
+        with self.subTest("in the last moment"):
+            switches = [False, True]
+            handle = Connection.handle_request
+
+            def late(connection, request, sink):
+                while switches:
+                    registry.set_enabled("handler", "mine", switches.pop(0))
+                return handle(connection, request, sink)
+
+            found.clear()
+            with mock.patch.object(Connection, "handle_request", late):
+                log.emit("a")
+                self.dealt_with(app)
+                expected = log.emit("a").id
+                self.dealt_with(app)
+            self.assertEqual((found, switches), ([expected], []))
+
+    def test_a_server_that_starts_while_it_is_off(self):
+        found = []
+        registry = Registry(os.path.join(self.base, "registry.db"))
+        self.addCleanup(registry.close)
+        log = self.outside()
+        for restarts in (False, True):
+            app = self.app(start=False)
+            app.on("a", name="mine")(lambda event: found.append(event.id))
+            app.start()
+            if not restarts:
+                registry.set_enabled("handler", "mine", False)
+                log.emit("a")
+                self.dealt_with(app)
+                app.server.stop()
+        registry.set_enabled("handler", "mine", True)
+        expected = log.emit("a").id
+        wait_until(lambda: found, what="the event")
+        self.dealt_with(app)
+        self.assertEqual(found, [expected])
+
     def test_handlers_can_use_things(self):
         app = self.app(home=False)
         said = []
@@ -518,6 +610,27 @@ class Handlers(BusCase):
                 app.server.restart(grace=1)
         self.dealt_with(app)
         self.assertEqual(found, list(range(30)))
+
+    def test_waiting_between_two_events(self):
+        """Nobody believes for a moment that this was the last one."""
+        found = []
+        app = self.app(home=False)
+
+        @app.on("tick", name="note")
+        def note(number):
+            found.append(number)
+
+        close = Connection.close
+
+        def slowly(connection, reason=""):
+            time.sleep(0.02)
+            close(connection, reason)
+
+        with mock.patch.object(Connection, "close", slowly):
+            for number in range(5):
+                app.events.emit("tick", number=number)
+            self.dealt_with(app)
+        self.assertEqual(found, list(range(5)))
 
     def test_too_much_to_do(self):
         """What the server cannot begin now is tried again."""
@@ -964,7 +1077,7 @@ class OverHttp(ApiCase):
             reply = self.request("GET", "/api/events?wait=500")
         self.assertEqual(reply.json, {"events": [], "last": 3})
         self.assertLess(time.monotonic() - started, 5)
-        self.assertEqual(len(app.events._subscriptions), 1)
+        wait_until(lambda: len(app.events._subscriptions) == 1)
 
     def test_a_stream(self):
         app = self.serve()

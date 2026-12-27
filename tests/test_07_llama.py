@@ -7,6 +7,7 @@ import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import time
 import unittest
@@ -14,12 +15,13 @@ from unittest import mock
 
 from hallway import Hallway, tool
 from hallway.chat import Kept, kept, llama
-from hallway.chat.gguf import ModelFile, find_models
+from hallway.chat.gguf import ModelFile, find_models, size_of
+from hallway.cli import llama as llama_command
 from hallway.device.model import LocalModel
 from hallway.errors import HallwayError, ToolError
 from hallway.home import Home
 
-from .support import ROOT, ServerCase, free_port
+from .support import ROOT, ServerCase, free_port, python_command
 from .test_07_chat import AgentCase
 from .test_07_cli import ChatCase, Screen
 
@@ -113,6 +115,17 @@ class ModelFiles(ServerCase):
             file.truncate(model.size - 1000 - 60)
         model = ModelFile(model.path)
         self.assertEqual((model.table_bytes, model.context), (0, 32768))
+
+    def test_several_files(self):
+        folder = self.tempdir()
+        first = write_model(f"{folder}/big-00001-of-00003.gguf")
+        own = os.path.getsize(first)
+        self.assertEqual(ModelFile(first).size, own)  # the others are missing
+        for number, size in ((2, 1000), (3, 500)):
+            with open(f"{folder}/big-{number:05}-of-00003.gguf", "wb") as file:
+                file.truncate(size)
+        self.assertEqual((ModelFile(first).size, size_of(first)), (own + 1500,) * 2)
+        self.assertEqual(size_of(write_model(f"{folder}/a-00001-of-b.gguf")), own)
 
     def test_who_needs_our_template(self):
         for template, wanted in (
@@ -645,9 +658,21 @@ class Llama(ChatCase):
         text = self.fail_quietly("llama", "--print")
         self.assertIn("There are several models", text)
         self.assertIn("Gemma-1B-Q8.gguf  0.0 GB", text)
+        self.assertIn("such as: hallway llama 1B\n", text)
         self.assertIn(second, self.succeed("llama", "1b", "--print"))
         self.assertIn(first, self.succeed("llama", first, "--print"))
         self.fail_with("there is no model 27b", "llama", "27b", "--print")
+
+    def test_a_part_of_the_name(self):
+        for names, expected in (
+            (["gemma-4-E2B-it-Q4_0.gguf", "gemma-3-270m-it-Q8_0.gguf"], "E2B"),
+            (["gemma-4-E2B-it-Q4_0.gguf", "gemma-4-E2B-it-Q8_0.gguf"], "Q4_0"),
+            (["a-b-Q4.gguf", "a-c-Q4.gguf", "x-b-Q4.gguf"], "a-b"),
+            (["tiny.gguf", "tiny-2.gguf"], "'/m y/0/tiny.gguf'"),
+        ):
+            with self.subTest(names):
+                paths = [f"/m y/{number}/{name}" for number, name in enumerate(names)]
+                self.assertEqual(llama_command._only_of(paths), expected)
 
     def fail_quietly(self, *arguments):
         code, output, _ = self.run_command(*arguments)
@@ -659,6 +684,7 @@ class Llama(ChatCase):
         text = self.succeed("llama", "--print", "--context", "4096", "--", "--threads", "3")
         self.assertIn("--ctx-size 4096", text)
         self.assertRegex(text, "--threads 3$")
+        self.assertEqual(text.count("--threads"), 1)
         self.assertIn("--port 8080", text)
         self.assertIn("--reasoning off", text)
         self.succeed("config", "model_thinks", "on")
@@ -710,6 +736,38 @@ class Llama(ChatCase):
                 screen.process.send_signal(number)
                 self.assertEqual(screen.process.wait(10), 128 + number)
                 self.assertEnded()
+
+    def test_a_signal_that_the_main_thread_does_not_see(self):
+        """It may also come just before the main thread falls asleep."""
+        code = """
+import signal, subprocess, sys, threading, time
+from hallway.cli import llama
+
+def interrupt():
+    time.sleep(0.2)
+    signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+
+llama._end_like_ctrl_c("SIGTERM")
+process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+threading.Thread(target=interrupt, daemon=True).start()
+try:
+    llama._wait_for_end(process)
+finally:
+    process.kill()
+"""
+        done = subprocess.run(python_command(code), capture_output=True, timeout=10)
+        self.assertEqual((done.returncode, done.stderr), (128 + signal.SIGTERM, b""))
+
+    def test_it_ends_by_itself(self):
+        before = signal.getsignal(signal.SIGCHLD)
+        for seconds in (0, 0.2):
+            with self.subTest(seconds):
+                code = f"import sys, time; time.sleep({seconds}); sys.exit(3)"
+                process = subprocess.Popen([sys.executable, "-c", code])
+                if not seconds:
+                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                self.assertEqual(llama_command._wait_for_end(process), 3)
+                self.assertIs(signal.getsignal(signal.SIGCHLD), before)
 
     def test_with_the_chat(self):
         self.model_file()

@@ -136,7 +136,7 @@ def command(
         options["--api-key-file"] = home.model_key
     found = [program]
     for name, value in options.items():
-        if name in known:
+        if name in known and name not in more:
             found += [name] if value is None else [name, str(value)]
     return [*found, *more]
 

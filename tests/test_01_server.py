@@ -131,8 +131,7 @@ class Pool(unittest.TestCase):
                     pool.submit(release.wait, lane=busy)
                 pool.submit(done.set, lane=free)
                 self.assertTrue(done.wait(5))
-                wait_until(lambda: pool.stats()["running"] == 2)
-                self.assertEqual(pool.stats()["queued"], 3)
+                wait_until(lambda: (pool.stats()["running"], pool.stats()["queued"]) == (2, 3))
                 pool.set_heavy_limit(1)  # which also counts for the background
                 release.set()
                 wait_until(lambda: pool.stats()["queued"] == 0)

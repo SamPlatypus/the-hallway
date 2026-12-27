@@ -21,7 +21,7 @@ from hallway.resources.change import add, change
 from hallway.resources.files import SharedFolder
 from hallway.resources.search import split
 
-from .support import ServerCase, in_thread, wait_until
+from .support import ServerCase, age, in_thread, wait_until
 
 IS_ROOT = os.geteuid() == 0
 
@@ -221,6 +221,7 @@ class AsResources(FilesCase):
 
     def test_changes(self):
         path = from_path(self.notes)
+        age(self.notes)
         with self.client_.listen(uris=[f"{path}/dentist.md", f"{path}/lists"]) as changes:
             wait_until(lambda: self.app.resources._updates._watcher is not None)
             self.write("notes/dentist.md", "moved to June")

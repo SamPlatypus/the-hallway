@@ -644,6 +644,12 @@ class Repairs(unittest.TestCase):
             repair({"tree": {"size": "1", "next": {"size": "2"}}, "lost": "3"}, schema),
             {"tree": {"size": 1, "next": {"size": 2}}, "lost": "3"},
         )
+        # "There is none" is something else than a wrong value.
+        self.assertEqual(repair({"tree": None}, schema), {})
+        self.assertEqual(
+            repair({"tree": {"size": 1, "next": "null"}}, schema), {"tree": {"size": 1}}
+        )
+        self.assertEqual(repair({"tree": None}, {**schema, "required": ["tree"]}), {"tree": None})
 
     def test_names(self):
         schema = {**OBJECT, "properties": {"file_name": {}, "a": {}, "A": {}}}

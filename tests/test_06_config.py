@@ -29,7 +29,7 @@ from hallway.protocol.uri import from_path
 from hallway.registry.schema import Schema
 from hallway.server import inner
 
-from .support import ServerCase, in_thread
+from .support import ServerCase, age, in_thread
 from .test_03_cli import CommandCase
 
 
@@ -353,6 +353,8 @@ class Following(HomeCase):
 
     def test_what_was_taken_back_is_gone_for_everybody(self):
         one, two = self.folder("one", a="first"), self.folder("two", b="second")
+        age(one)
+        age(two)
         self.configure(folders=[one, two])
         app = self.app()
         client = self.ask(app)

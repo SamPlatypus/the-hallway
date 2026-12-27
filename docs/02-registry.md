@@ -38,6 +38,7 @@ flowchart LR
 | `registry/definitions.py` | Checks definitions, and drops fields that older clients do not know. |
 | `registry/schema.py`, `formats.py`, `regex.py` | JSON Schema validation. |
 | `registry/compat.py` | Compares two versions of a definition. |
+| `registry/references.py` | What `{"$ref": "#/$defs/Node"}` means. |
 | `registry/folder.py`, `watch.py` | Finds definitions in files and notices changes. |
 | `registry/servers.py` | Finds running servers. |
 | `registry/listing.py` | `tools/list`, `prompts/list`, `resources/list` and `resources/templates/list`. |
@@ -166,7 +167,8 @@ that were remembered. Files whose name starts with an underscore define nothing;
 there for the others to use.
 
 **Switch something off:** `registry.set_enabled("tool", "search", False)`. This is
-remembered and also reaches other processes that use the same file.
+remembered and also reaches other processes that use the same file. When it is on again,
+`registry.enabled_since("tool", "search")` tells since when.
 
 **React to changes:** `registry.on_change(callback)` gets a set such as `{"tools"}`.
 

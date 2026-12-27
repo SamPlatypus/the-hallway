@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 
 from ..protocol import jsonrpc, versions
+from ..registry.references import look_up
 from .base import Sink
 from .http1 import HttpError
 
@@ -43,6 +45,11 @@ _STATUS = {
     jsonrpc.INVALID_REQUEST: 400,
     jsonrpc.METHOD_NOT_FOUND: 404,
 }
+#: Keywords of a schema that contain schemas with names of their own, or any data, and those
+#: that mean something else within a larger document.
+_WITH_NAMES = ("properties", "patternProperties", "dependentSchemas")
+_WITH_DATA = ("const", "default", "enum", "examples")
+_LEFT_OUT = ("$defs", "definitions", "$id", "$schema")
 _ERROR = {
     "description": "It did not work. The text says why.",
     "content": {
@@ -209,16 +216,17 @@ class RestApi:
         host = exchange.request.headers.get("host") or exchange.transport.origin[7:]
 
         def finish(found: dict[str, Any]) -> None:
-            info = {"title": server.title or server.name, "version": server.version}
+            shared: dict[str, Any] = {}
+            components = {"schemas": shared}
             document: dict[str, Any] = {
                 "openapi": "3.1.0",
-                "info": info,
+                "info": {"title": server.title or server.name, "version": server.version},
                 "servers": [{"url": f"http://{host}"}],
-                "paths": {_path(tool["name"]): _operation(tool) for tool in found["tools"]},
+                "paths": {_path(tool["name"]): _operation(tool, shared) for tool in found["tools"]},
+                "components": components,
             }
             if exchange.transport.token is not None:
-                scheme = {"type": "http", "scheme": "bearer"}
-                document["components"] = {"securitySchemes": {"token": scheme}}
+                components["securitySchemes"] = {"token": {"type": "http", "scheme": "bearer"}}
                 document["security"] = [{"token": []}]
             reply(exchange, document)
 
@@ -374,17 +382,12 @@ def _path(name: str) -> str:
     return f"{START}/tools/{name}"
 
 
-def _operation(tool: dict[str, Any]) -> dict[str, Any]:
+def _operation(tool: dict[str, Any], shared: dict[str, Any]) -> dict[str, Any]:
     """A tool as an operation of OpenAPI, whose schemas are the same since 3.1."""
-    schema = dict(tool["inputSchema"])
-    if "$defs" in schema:  # otherwise its references would mean the whole document
-        schema["$id"] = f"{_path(tool['name'])}/parameters"
+    schema = adapt(tool["inputSchema"], tool["name"], shared)
     answer: dict[str, Any] = {"text": {"type": "string"}}
-    output = tool.get("outputSchema")
-    if output:
-        answer["data"] = output
-        if "$defs" in output:
-            answer["data"] = {**output, "$id": f"{_path(tool['name'])}/data"}
+    if tool.get("outputSchema"):
+        answer["data"] = adapt(tool["outputSchema"], f"{tool['name']}.data", shared)
     result = {"type": "object", "properties": answer}
     return {
         "post": {
@@ -401,3 +404,50 @@ def _operation(tool: dict[str, Any]) -> dict[str, Any]:
             },
         }
     }
+
+
+def adapt(schema: Any, name: str, shared: dict[str, Any]) -> Any:
+    """Make a schema fit into an OpenAPI document.
+
+    There, ``#/$defs/Node`` would mean something in the whole document. So what a
+    reference leads to is put into ``shared``, which becomes ``components/schemas``:
+    the only place where all programs look for it. Its name begins with ``name``.
+    """
+    places: dict[str, str] = {}
+
+    def place(reference: str) -> str:
+        """Where a reference leads now. Empty if it leads nowhere."""
+        target = look_up(reference, schema)
+        if target is None:
+            return ""
+        if reference not in places:
+            last = reference[1:].rpartition("/")[2]
+            wanted = re.sub(r"[^A-Za-z0-9._-]", "_", f"{name}.{last}" if last else name)
+            chosen, number = wanted, 1
+            while chosen in shared:
+                number += 1
+                chosen = f"{wanted}_{number}"
+            places[reference] = f"#/components/schemas/{chosen}"
+            shared[chosen] = {}  # already there, because it may contain itself
+            shared[chosen] = copy(target)
+        return places[reference]
+
+    def copy(part: Any) -> Any:
+        if isinstance(part, list):
+            return [copy(each) for each in part]
+        if not isinstance(part, dict):
+            return part
+        found: dict[str, Any] = {}
+        for key, value in part.items():
+            if key == "$ref":
+                if address := place(value):
+                    found[key] = address
+            elif key in _WITH_NAMES and isinstance(value, dict):
+                found[key] = {name: copy(each) for name, each in value.items()}
+            elif key in _WITH_DATA:
+                found[key] = value
+            elif key not in _LEFT_OUT:
+                found[key] = copy(value)
+        return found
+
+    return copy(schema)

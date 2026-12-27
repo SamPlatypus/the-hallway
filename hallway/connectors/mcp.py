@@ -44,6 +44,9 @@ _DISCOVER_SECONDS = 30.0
 _MAX_CHAIN = 4
 #: How long a program may take to end by itself. Then it is told to, and then made to.
 _EXIT_SECONDS = 1.5
+#: Pause before its lists are read once more. Some servers report a change whenever
+#: somebody has looked at them.
+_RENEW_SECONDS = 1.0
 #: Resources in the list. Others can still be read, if somebody knows their address.
 _MAX_RESOURCES = 200
 #: Addresses that tools have mentioned lately.
@@ -118,10 +121,17 @@ class McpServer(Connector):
     def open(self) -> None:
         self._relay = Relay(self.name, self.timeout)
         self._followed = set()
+        with self._lock:
+            # What changes until the lists have been read is only noted for now.
+            self._is_outdated, self._is_renewing = False, True
         self._client = client = self._connect()
         self._refuse_myself(client)
-        self.offer(self._listing(client))
         self._listen(client, set())
+        self.offer(self._listing(client))
+        with self._lock:
+            self._is_renewing = is_outdated = self._is_outdated
+        if is_outdated:
+            self._renew_soon()
 
     def close(self) -> None:
         self._relay.close()
@@ -359,7 +369,10 @@ class McpServer(Connector):
                 if self._is_renewing:
                     return
                 self._is_renewing = True
-            threading.Thread(target=self._renew, name=f"list {self.name}", daemon=True).start()
+            self._renew_soon()
+
+    def _renew_soon(self) -> None:
+        threading.Thread(target=self._renew, name=f"list {self.name}", daemon=True).start()
 
     def _renew(self) -> None:
         """Read the lists again, until nothing has changed in the meantime."""
@@ -374,6 +387,7 @@ class McpServer(Connector):
                 self.offer(self._listing(client))
             except HallwayError as exc:
                 self.log.info("cannot read its lists again: %s", exc)
+            self._end.wait(_RENEW_SECONDS)
 
     # -- passing on ----------------------------------------------------------
 

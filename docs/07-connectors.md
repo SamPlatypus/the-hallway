@@ -366,7 +366,7 @@ $ hallway events
 | `watch()` | Waits for changes. Runs all the time on a thread of its own, while there is a server |
 | `close()` | Disconnects |
 | `is_alive()` | Whether the connection still works |
-| `follow(uris)` | Clients want to know when these resources change |
+| `follow(uris)` | Clients want to know when these resources change. They hear about each once at the beginning, because it may have changed before |
 | `facts()` | What `hallway plug NAME` and `hallway status --json` say about it |
 
 | And use | |
