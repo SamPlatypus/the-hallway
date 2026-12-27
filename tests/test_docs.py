@@ -9,7 +9,7 @@ import unittest
 
 from hallway.config import Config, keys
 
-from .support import ROOT, python_command
+from .support import ROOT, free_port, python_command
 
 #: Documents whose examples can be run one after the other in one program.
 RUNNABLE = (
@@ -20,6 +20,7 @@ RUNNABLE = (
     "06-mobile.md",
     "07-connectors.md",
     "07-events.md",
+    "07-integration.md",
 )
 
 
@@ -50,9 +51,12 @@ class Examples(unittest.TestCase):
         for name in RUNNABLE:
             with open(os.path.join(ROOT, "docs", name), encoding="utf-8") as file:
                 blocks = re.findall(r"^```python\n(.*?)^```", file.read(), re.DOTALL | re.MULTILINE)
+            # Nothing but mistakes goes to stderr, and no port that others may need is used.
+            code = "from hallway import log\nlog.configure('warning')\n" + "\n".join(blocks)
+            code = re.sub(r"(?<=\.http\()\d+", lambda _: str(free_port()), code)
             with self.subTest(file=name), tempfile.TemporaryDirectory() as home:
                 done = subprocess.run(
-                    python_command("\n".join(blocks)),
+                    python_command(code),
                     # On a phone, documents: must not be the real folder.
                     env={**os.environ, "HOME": home, "EXTERNAL_STORAGE": home},
                     capture_output=True,

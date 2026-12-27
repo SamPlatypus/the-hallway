@@ -98,7 +98,10 @@ class _Daemon:
             self._report.failed(exc)
             raise
         if self._starts_again:
-            self._replace()
+            if self._lock.is_there():
+                self._replace()
+            # Its settings are gone, too. With the usual ones, it would make a new home.
+            _log.warning("not starting again (%s was deleted)", self._home.path)
         if os.environ.pop(_AWAKE_VARIABLE, None):
             self._call_termux("termux-wake-unlock")
         _log.info("stopped")

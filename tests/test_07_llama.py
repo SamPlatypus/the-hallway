@@ -19,7 +19,7 @@ from hallway.device.model import LocalModel
 from hallway.errors import HallwayError, ToolError
 from hallway.home import Home
 
-from .support import ROOT, ServerCase
+from .support import ROOT, ServerCase, free_port
 from .test_07_chat import AgentCase
 from .test_07_cli import ChatCase, Screen
 
@@ -600,11 +600,6 @@ fake.pages["/props"] = (200, {{
 while True:
     time.sleep(1)
 """
-
-
-def free_port():
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        return server.getsockname()[1]
 
 
 class Llama(ChatCase):

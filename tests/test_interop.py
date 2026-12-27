@@ -16,8 +16,7 @@ import warnings
 from base64 import b64decode
 
 from .conformance.server import build
-from .support import ROOT, TOKEN, ServerCase, wait_until
-from .test_06_background import free_port
+from .support import ROOT, TOKEN, ServerCase, free_port, wait_until
 from .test_07_connectors import ConnectorCase
 
 try:

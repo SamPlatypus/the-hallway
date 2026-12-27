@@ -25,7 +25,7 @@ from hallway.config import Config
 from hallway.errors import HallwayError, RpcError
 from hallway.home import Home
 
-from .support import ROOT, ServerCase, in_thread, python_command, wait_until
+from .support import ROOT, ServerCase, free_port, in_thread, python_command, wait_until
 from .test_03_cli import CommandCase
 
 SLOW = """
@@ -45,12 +45,6 @@ def secret() -> str:
 
 NEEDS = {"env": ["HALL_SECRET"]}
 """
-
-
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
 
 
 class BackgroundCase(ServerCase):
@@ -172,6 +166,19 @@ class Running(BackgroundCase):
         os.rename(self.home, f"{self.home}.old")
         lock = f"{self.home}.old/server.lock"
         wait_until(lambda: holder(lock) is None, what="the end of the server")
+        self.assertFalse(os.path.exists(self.home))
+
+    def test_no_new_home(self):
+        """The settings are gone together with it, so the server wants to start again."""
+        self.start()
+        moved = f"{self.home}.old"
+        os.rename(self.home, moved)
+        with contextlib.suppress(OSError, HallwayError), background.client(moved) as client:
+            client.list_tools()
+        wait_until(lambda: holder(f"{moved}/server.lock") is None, what="the end of the server")
+        self.assertFalse(os.path.exists(self.home))
+        with open(f"{moved}/server.log", encoding="utf-8") as file:
+            self.assertIn("starting again (changes of background.http)", file.read())
 
     def test_running_calls_are_finished(self):
         self.start()

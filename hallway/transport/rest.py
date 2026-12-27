@@ -290,11 +290,13 @@ class _Call(Sink):
             return
         try:
             if error_code is not None:
-                raise HttpError(
-                    # What was refused before it began can be tried again.
-                    503 if early else _STATUS.get(error_code, 500),
-                    message["error"]["message"],
-                )
+                error = message["error"]
+                status = _STATUS.get(error_code, 500)
+                if early:  # what was refused before it began can be tried again
+                    status = 503
+                elif status == 400 and "uri" in (error.get("data") or {}):
+                    status = 404  # there is no such resource
+                raise HttpError(status, error["message"])
             result = message["result"]
             if self._pages:
                 self._found += result[self._pages]

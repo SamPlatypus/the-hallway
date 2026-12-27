@@ -222,7 +222,15 @@ class Rest(ApiCase):
         self.assertEqual(page.headers["content-security-policy"], "sandbox")
         image = self.request("GET", f"/api/read?uri={quote(listed['my notes/x.png'])}")
         self.assertEqual((image.headers["content-type"], image.body), ("image/png", b"\x89PNG"))
-        self.assertEqual(self.request("GET", "/api/read?uri=file:///etc/passwd").status, 400)
+        self.assertEqual(self.request("GET", "/api/read?uri=file:///etc/passwd").status, 404)
+
+        @app.resource("lamp://state")
+        def state() -> str:
+            raise ToolError("the lamp has no power")
+
+        failed = self.request("GET", "/api/read?uri=lamp://state")
+        self.assertEqual(failed.status, 500)
+        self.assertEqual(failed.json["error"]["message"], "the lamp has no power")
 
     def test_prompts(self):
         app = self.serve()

@@ -289,6 +289,12 @@ def pretend_programs(case, **scripts):
     return folder
 
 
+def free_port():
+    """A port on which nothing else listens at the moment."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        return server.getsockname()[1]
+
+
 def python_command(code):
     """A command that runs ``code`` with the package importable."""
     prelude = f"import sys; sys.path.insert(0, {ROOT!r})\n"
