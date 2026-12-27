@@ -8,11 +8,11 @@ the app only sees the answer, and what was done as the thoughts of the model.
 
 from __future__ import annotations
 
-import itertools
 import json
 import os
 import threading
 import time
+from contextlib import closing
 
 from .. import log
 from ..errors import CannotAsk, HallwayError, RequestCancelled
@@ -26,7 +26,7 @@ from .kept import Kept
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
     from typing import Any
 
     from ..app import Hallway
@@ -154,14 +154,15 @@ class ChatApi:
                 kept=self._kept_for(question, model),
                 situations=self._situations,
             )
-            steps = itertools.chain(
-                agent.recall(cancel=cancel), agent.run(question.messages, cancel=cancel)
-            )
+
+            def steps() -> Generator[Step]:
+                yield from agent.recall(cancel=cancel)
+                yield from agent.run(question.messages, cancel=cancel)
+
             answer = _Answer(str(agent.facts().get("name") or "local"))
-            if question.streams:
-                self._stream(exchange, answer, steps, agent, question)
-            else:
-                self._collect(exchange, answer, steps, agent, question)
+            reply_to = self._stream if question.streams else self._collect
+            with closing(steps()) as found:
+                reply_to(exchange, answer, found, agent, question)
 
     def _kept_for(self, question: _Question, model: LocalModel) -> Kept | None:
         """What the model has read about the tools, if that is worth a file."""

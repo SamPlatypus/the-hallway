@@ -909,6 +909,21 @@ class Agents(AgentCase):
         found = [(s.done, s.total, s.text) for s in steps if s.kind == "progress"]
         self.assertEqual(found, [(1, 2, "half"), (2, 2, "all")])
 
+    def endless(self):
+        """A tool that only ends if it is interrupted, and how to know that it has."""
+        ended = threading.Event()
+
+        def wait(ctx) -> str:
+            try:
+                while True:
+                    ctx.progress(1)
+                    time.sleep(0.02)
+            finally:
+                ended.set()
+
+        wait.__annotations__["ctx"] = "Context"
+        return wait, ended
+
     def test_cancel(self):
         """The model stops, and so does a tool."""
         fake = self.model("One two three")
@@ -921,17 +936,7 @@ class Agents(AgentCase):
                     cancel.cancel("enough")
         self.assertTrue(fake.noticed.wait(5))
 
-        ended = threading.Event()
-
-        def wait(ctx) -> str:
-            try:
-                while True:
-                    ctx.progress(1)
-                    time.sleep(0.02)
-            finally:
-                ended.set()
-
-        wait.__annotations__["ctx"] = "Context"
+        wait, ended = self.endless()
         fake = self.model(call("wait"), "Never")
         cancel = CancelToken()
         with self.assertRaises(RequestCancelled):
@@ -943,15 +948,26 @@ class Agents(AgentCase):
         self.assertTrue(ended.wait(5))
 
     def test_a_reader_that_goes_away(self):
-        """Whoever stops listening does not leave the model talking."""
+        """Whoever stops listening does not leave the model talking, or a tool working."""
+        question = [{"role": "user", "content": "Go"}]
+        wait, ended = self.endless()
         fake = self.model("One two three")
         fake.pause = threading.Event()
-        steps = self.agent(fake).run([{"role": "user", "content": "Go"}])
-        for step in steps:
-            if step.kind == "text":
-                break
-        steps.close()
-        self.assertTrue(fake.noticed.wait(5))
+        slow = self.model(call("wait"), "Never")
+        agent = self.agent(fake)
+        for kind, steps, noticed in (
+            ("text", agent.run(question), fake.noticed),
+            ("reading", agent.prepare(), fake.noticed),
+            ("progress", self.agent(slow, wait).run(question), ended),
+        ):
+            with self.subTest(kind):
+                noticed.clear()
+                for step in steps:
+                    if step.kind == kind:
+                        break
+                # Not every version of Python tidies up what "steps" itself was going through.
+                steps.close()
+                self.assertTrue(noticed.wait(5))
 
     def test_a_broken_answer(self):
         fake = self.model("Hello")

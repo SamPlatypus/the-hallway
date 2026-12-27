@@ -23,10 +23,12 @@ import os
 import queue
 import threading
 import time
+from contextlib import closing
 
 from ..device.model import TooLong
 from ..errors import CannotAsk, HallwayError, RpcError, ToolError
 from ..kit.content import clean, shorten
+from ..server.cancel import CancelToken
 from .form import Call, Native, Written
 from .kept import WORTH_SECONDS
 
@@ -37,7 +39,6 @@ if TYPE_CHECKING:
 
     from ..client import Client
     from ..device.model import LocalModel
-    from ..server.cancel import CancelToken
     from .form import Message, Reading, Tool
     from .kept import Kept
 
@@ -266,7 +267,7 @@ class Agent:
         more = f", and {len(files) - len(names)} more" if len(files) > len(names) else ""
         return ", ".join(names) + more
 
-    def prepare(self, *, cancel: CancelToken | None = None) -> Iterator[Step]:
+    def prepare(self, *, cancel: CancelToken | None = None) -> Generator[Step]:
         """Let the model read what comes before every question.
 
         That takes longer than the answer on many phones. It can happen while the
@@ -277,7 +278,7 @@ class Agent:
         question: Message = {"role": "user", "content": "Hello"}
         yield from _progress(self._chat(self.tools(), [question], True, cancel, max_tokens=1))
 
-    def recall(self, *, cancel: CancelToken | None = None) -> Iterator[Step]:
+    def recall(self, *, cancel: CancelToken | None = None) -> Generator[Step]:
         """Let the model know what is the same in every conversation, if this has ``kept``.
 
         It comes from a file, or the model reads it and there is a file afterwards.
@@ -321,12 +322,14 @@ class Agent:
         steps = self.run(self.messages, cancel=cancel)
         return "".join(step.text for step in steps if step.kind == TEXT)
 
-    def run(self, messages: list[Message], *, cancel: CancelToken | None = None) -> Iterator[Step]:
+    def run(self, messages: list[Message], *, cancel: CancelToken | None = None) -> Generator[Step]:
         """Answer the last of the ``messages``, step by step.
 
         They are in the form of OpenAI: each has a ``role`` and ``content``. What
         the model says and what the tools return is added to them. Raises
         :class:`~hallway.errors.ToolError` if the model cannot answer.
+
+        Its ``close()`` ends the answer, and so does ``cancel`` from another thread.
         """
         self.facts()
         tools = self.tools()
@@ -342,19 +345,21 @@ class Agent:
             if not may_call:
                 _give_up(messages)
             reading = self._form.reading()
-            for event in self._chat(tools, messages, may_call, cancel):
-                progress = event.get("prompt_progress")
-                if progress:
-                    yield _reading(progress)
-                thought = _thought_in(event)
-                if thought:
-                    yield Step(THOUGHT, thought)
-                text = reading.take(event)
-                if text:
-                    yield Step(TEXT, before + text)
-                    before = ""
-                if reading.is_complete:
-                    break
+            # Without "closing", the model would go on until Python tidies up.
+            with closing(self._chat(tools, messages, may_call, cancel)) as events:
+                for event in events:
+                    progress = event.get("prompt_progress")
+                    if progress:
+                        yield _reading(progress)
+                    thought = _thought_in(event)
+                    if thought:
+                        yield Step(THOUGHT, thought)
+                    text = reading.take(event)
+                    if text:
+                        yield Step(TEXT, before + text)
+                        before = ""
+                    if reading.is_complete:
+                        break
             text = reading.finish()
             if text:
                 yield Step(TEXT, before + text)
@@ -437,11 +442,12 @@ class Agent:
             result = {"content": [{"type": "text", "text": refusal}], "isError": True}
         else:
             result = {}
-            for step in self._call(call, cancel):
-                if isinstance(step, Step):
-                    yield step
-                else:
-                    result = step
+            with closing(self._call(call, cancel)) as steps:
+                for step in steps:
+                    if isinstance(step, Step):
+                        yield step
+                    else:
+                        result = step
         content = self._content(result)
         failed = bool(result.get("isError"))
         message: Message = {"role": "tool", "tool_call_id": call.id, "content": content}
@@ -457,9 +463,12 @@ class Agent:
             return True
         return self.confirm(call, tool)
 
-    def _call(self, call: Call, cancel: CancelToken | None) -> Iterator[Step | dict[str, Any]]:
+    def _call(self, call: Call, cancel: CancelToken | None) -> Generator[Step | dict[str, Any]]:
         """Yields what a tool reports, and at the end its result."""
         arrived: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        # The tool also ends if nobody waits for it any more.
+        ending = CancelToken()
+        remove = cancel and cancel.on_cancel(lambda: ending.cancel(cancel.reason))
 
         def progress(done: float, total: float | None, message: str | None) -> None:
             arrived.put(Step(PROGRESS, message or "", call=call, done=done, total=total))
@@ -472,7 +481,7 @@ class Agent:
                         call.arguments,
                         max_text=self.result_room(),
                         on_progress=progress,
-                        cancel=cancel,
+                        cancel=ending,
                         timeout=_TOOL_SECONDS,
                     )
                 )
@@ -481,15 +490,20 @@ class Agent:
 
         # The tool runs on another thread, so that its reports can be passed on.
         threading.Thread(target=work, name="tool of the chat", daemon=True).start()
-        while True:
-            item = arrived.get()
-            if isinstance(item, (RpcError, CannotAsk)):
-                item = {"content": [{"type": "text", "text": str(item)}], "isError": True}
-            if isinstance(item, BaseException):
-                raise item
-            yield item
-            if not isinstance(item, Step):
-                return
+        try:
+            while True:
+                item = arrived.get()
+                if isinstance(item, (RpcError, CannotAsk)):
+                    item = {"content": [{"type": "text", "text": str(item)}], "isError": True}
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+                if not isinstance(item, Step):
+                    return
+        finally:
+            if remove:
+                remove()
+            ending.cancel("nobody waits for the answer any more")
 
     def _content(self, result: dict[str, Any]) -> Any:
         """A result as the content of a message."""
@@ -531,7 +545,7 @@ class Agent:
         may_call: bool,
         cancel: CancelToken | None,
         **options: Any,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any]]:
         """Send what fits into the memory of the model."""
         opening = self.opening()
         beginning = self._beginning(tools)
@@ -570,11 +584,12 @@ class Agent:
                 messages = _shorter(messages) if attempt else messages
 
 
-def _progress(events: Iterable[dict[str, Any]]) -> Iterator[Step]:
-    for event in events:
-        progress = event.get("prompt_progress")
-        if progress:
-            yield _reading(progress)
+def _progress(events: Generator[dict[str, Any]]) -> Generator[Step]:
+    with closing(events):
+        for event in events:
+            progress = event.get("prompt_progress")
+            if progress:
+                yield _reading(progress)
 
 
 def _thought_in(event: dict[str, Any]) -> str:

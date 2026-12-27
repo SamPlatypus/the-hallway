@@ -190,7 +190,7 @@ class AsResources(FilesCase):
                 file.write("odd")
         except OSError:
             self.skipTest("this file system does not allow it")
-        [found] = [r for r in self.client_.list_resources() if "bad" in r["uri"]]
+        [found] = [r for r in self.client_.list_resources() if "/bad" in r["uri"]]
         self.assertTrue(found["uri"].endswith("/bad%FF.txt"))
         self.assertEqual(self.read("/bad%FF.txt")["text"], "odd")
 

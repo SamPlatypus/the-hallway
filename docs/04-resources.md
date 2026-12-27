@@ -165,6 +165,10 @@ name leads there or a service redirects to it. This is a way to local data, not 
 of the phone. Only `GET` is possible: whatever changes something should be a tool, about
 which the user is asked.
 
+**One report too many is better than one too few.** A file may change in the very moment in
+which a client subscribes to it. Nobody can tell then whether the client has read the old or the
+new text, so it is told once more.
+
 **There is no search index.** It would have to be kept up to date all the time, and reading
 the files is fast enough. The best results come first (BM25, the formula of most search
 engines), and a question such as *When is my appointment with the dentist?* works as a

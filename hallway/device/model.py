@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import closing
 
 from ..errors import CannotAsk, ToolError
 from ..server import inner
@@ -18,7 +19,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     import http.client
     import socket
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterator, Mapping
     from typing import Any
 
     from ..server.cancel import CancelToken
@@ -234,11 +235,11 @@ class LocalModel(LocalService):
 
     def chat(
         self, request: dict[str, Any], *, cancel: CancelToken | None = None
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any]]:
         """Send a request in the protocol of OpenAI, and yield the answer piece by piece.
 
         The request needs only ``messages``. Each piece is a ``chat.completion.chunk``.
-        Whoever stops asking for more ends the request, so that the model does not
+        Whoever does not want more calls ``close()``, so that the model does not
         go on for nothing. Raises the same errors as :meth:`generate`.
         """
         return self.stream("/v1/chat/completions", self.usual(request), cancel=cancel)
@@ -258,7 +259,7 @@ class LocalModel(LocalService):
 
     def stream(
         self, path: str, request: dict[str, Any], *, cancel: CancelToken | None = None
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any]]:
         """Send any request that is answered piece by piece."""
         import http.client
 
@@ -342,7 +343,7 @@ class LocalModel(LocalService):
 
     def _collect(
         self,
-        answer: Iterator[dict[str, Any]],
+        answer: Generator[dict[str, Any]],
         params: dict[str, Any],
         on_text: Callable[[str], object] | None,
         on_read: Callable[[int, int], object] | None,
@@ -351,20 +352,21 @@ class LocalModel(LocalService):
         text = ""
         reason = None
         model = self.model
-        for event in answer:
-            model = event.get("model") or model
-            progress = event.get("prompt_progress")
-            if progress and on_read is not None:
-                on_read(progress.get("processed", 0), progress.get("total", 0))
-            for choice in event.get("choices") or ():
-                piece = (choice.get("delta") or {}).get("content") or ""
-                text += piece
-                reason = choice.get("finish_reason") or reason
-                if piece and on_text is not None:
-                    on_text(piece)
-            if len(text) > _MAX_ANSWER_CHARS:
-                reason = "length"
-                break
+        with closing(answer):
+            for event in answer:
+                model = event.get("model") or model
+                progress = event.get("prompt_progress")
+                if progress and on_read is not None:
+                    on_read(progress.get("processed", 0), progress.get("total", 0))
+                for choice in event.get("choices") or ():
+                    piece = (choice.get("delta") or {}).get("content") or ""
+                    text += piece
+                    reason = choice.get("finish_reason") or reason
+                    if piece and on_text is not None:
+                        on_text(piece)
+                if len(text) > _MAX_ANSWER_CHARS:
+                    reason = "length"
+                    break
         if reason is None:
             raise ToolError("The language model has stopped in the middle of its answer.")
         if _choices(params):

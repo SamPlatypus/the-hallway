@@ -145,8 +145,8 @@ flowchart TB
 
 ## What has been tried, and what has not
 
-The tests run on Linux and in the userland of Termux, which has the Python for Android, with
-Python 3.10 to 3.14. The conformance suite of the protocol passes, and the official SDK for
+The tests run on Linux with Python 3.10 to 3.14, and in the userland of Termux, which has
+Python 3.14 for Android. The conformance suite of the protocol passes, and the official SDK for
 Python works with the server and with the client. The documents were written with real models in
 llama.cpp.
 
