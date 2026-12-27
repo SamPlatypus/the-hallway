@@ -67,7 +67,8 @@ flowchart TB
    the modern rules, everything after an `initialize` by the legacy rules. Both
    can be mixed on one connection.
 3. `Server.dispatch` runs the handler inline (tiny work), in the *light* lane
-   (listing, reading) or in the *heavy* lane (tool calls, two at a time).
+   (listing, reading) or in the *heavy* lane (tool calls, two at a time). A third
+   lane is for [events](07-events.md), so that they never keep a client waiting.
 4. The handler returns a dictionary or raises `RpcError`. `RequestContext` makes
    sure that exactly one final answer is sent, and nothing after it.
 
@@ -77,7 +78,8 @@ flowchart TB
 Termux. The server uses lazy threads that exit after 15 idle seconds, and one
 reactor thread that all sockets share. An idle server only has blocked threads and
 does not wake the processor at all. For the same reason the core avoids `logging`,
-`http.server`, `dataclasses` and other expensive modules; a test guards this.
+`http.server`, `dataclasses` and other expensive modules; a test guards this. Your
+own functions can be `async` nevertheless: see [Your own apps](07-integration.md#with-asyncio).
 
 Measured in the Termux userland (Python 3.14, x86-64 container), median of 15:
 
@@ -216,7 +218,8 @@ with Client.unix("~/server.sock") as client:  # or .stdio([...]), .http(url, tok
 
 It prefers the modern protocol, falls back to `initialize`, answers the server's
 questions through `on_elicit`, `on_url`, `on_sample` and `roots`, and raises `ClientError`
-for every kind of connection problem and `RpcError` for errors the server reports.
+for every kind of connection problem and `RpcError` for errors the server reports. If a
+server of version `2025-11-25` ends a stream early, the client asks for the rest of it.
 
 ## Tests
 

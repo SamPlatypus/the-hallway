@@ -314,6 +314,9 @@ transport = shop.http(8767, token="shop-password")
 transport.routes["/shop"] = price
 ```
 
+A request may have 4 MB. `transport.rooms["/shop"] = 32 * 1024 * 1024` allows more, for those
+who have the password.
+
 ## Tests
 
 `test_07_api` covers all addresses, passwords, web pages, OpenAPI (with a check that its schemas

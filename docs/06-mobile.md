@@ -24,7 +24,9 @@ Running since a moment ago, as process 14
   Memory   24 MB
 ```
 
-For llama.cpp, put this into the file for `--mcp-servers-config`:
+`hallway chat` and `hallway llama` use this server without being told: see
+[Chat](07-chat.md). If you start `llama-server` yourself, put this into the file for
+`--mcp-servers-config`, and into the settings of any other client:
 
 ```json
 {"mcpServers": {"phone": {"command": "hallway", "args": ["connect"]}}}
@@ -34,7 +36,8 @@ For llama.cpp, put this into the file for `--mcp-servers-config`:
 that server if it is not running. So several clients can share one, and none of them has to
 know what is shared.
 
-Two more commands are worth running once:
+After an update of Hallway, `hallway restart` lets the server use the new version. Two more
+commands are worth running once:
 
 * `hallway autostart on` starts the server together with the phone.
 * `hallway doctor` tries everything and says what to do about what does not work. It also

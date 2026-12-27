@@ -48,7 +48,7 @@ whether they have to ask the user first, `timeout=5` limits the time, and `min_b
 a tool from running down the battery.
 
 `hallway new` without a name lists the templates: `basic`, `files`, `sqlite`, `program`,
-`web`, `ask` and `classes`, and those of the next two stages.
+`web`, `ask` and `classes`, and those of the later stages.
 
 ## How the parts fit together
 
@@ -106,6 +106,7 @@ NEEDS = {
     "resources": ["device://battery", "notes/*"],  # of this server, for ctx.read()
     "tools": ["search_files"],  # for ctx.call(), or True for all
     "prompts": ["persona"],  # for ctx.fill()
+    "events": ["window.open"],  # for ctx.emit(), besides those that begin with its name
     "memory_mb": 512,
 }
 ```
@@ -152,8 +153,10 @@ that is wrong.
 `ctx.confirm("Delete 5 files?")` asks for permission. Clients of the current protocol
 repeat the whole call with the answer, so the function runs again from the start: first
 find out everything, then ask, then act. An answer counts only for exactly the question
-that was asked. If the user says no, raise `ToolError("Nothing was deleted.")`: in an ordinary
-result, small models overlook that, and say that they have done it.
+that was asked. If the app in use cannot show a question, llama.cpp among them, a
+notification with buttons appears on the phone. If the user says no, raise
+`ToolError("Nothing was deleted.")`: in an ordinary result, small models overlook that,
+and say that they have done it.
 
 **The model's memory is precious.** Results are cut after 20 000 characters, with a note
 that says so. `hallway check` tells how much of the model's memory each tool takes up in
@@ -202,8 +205,9 @@ other get one more process if there is none left.
 Everything is kept in `~/.hallway`, or in the directory named by `--home` or
 `HALLWAY_HOME`. Clients that connect over HTTP need the password in `~/.hallway/token`.
 
-To let llama.cpp use the tools, start `llama-server` with `--mcp-servers-config` and this
-file:
+`hallway llama` starts llama.cpp with all tools, and `hallway chat` lets you talk with it:
+see [Chat](07-chat.md). If you start `llama-server` yourself, add `--mcp-servers-config` with
+this file:
 
 ```json
 {"mcpServers": {"phone": {"command": "hallway", "args": ["serve"]}}}
@@ -237,10 +241,13 @@ with app, app.client() as client:  # or: app.run()
 
 Without `home`, nothing is stored and there are no plugins. `app.server`, `app.registry`,
 `app.sandbox` and `app.tools` are the parts it is made of, and `plugins=[...]` adds more
-folders.
+folders. [Your own apps](07-integration.md) says more about windows, event loops and other
+programs.
 
 **Add tools to an existing server:** `tools = server.mount(Tools(registry))`, then
-`tools.add(function)` and `tools.remove("name")`, also while the server is running.
+`tools.add(function)` and `tools.remove("name")`, also while the server is running. The
+function can be the method of an object, such as `tools.add(lamp.turn_on)`, and it can be
+`async`.
 
 **Write a tool as a class** if a function is not enough, for example to load something
 once and use it in every call:
@@ -268,9 +275,10 @@ structured data with an output schema. `Result` gives full control.
 
 **Use the context** by adding a parameter named `ctx`: `ctx.data_dir`, `ctx.time_left`,
 `ctx.progress(3, 10)`, `ctx.log("...")`, `ctx.ask(...)`, `ctx.confirm(...)`,
-`ctx.sample(...)` to ask a language model, and `ctx.roots()`. If the client cannot do
-what a tool needs, the tool ends with an explanation. `ctx.can_ask` and `ctx.can_sample`
-tell in advance.
+`ctx.sample(...)` to ask a language model, `ctx.emit(...)` to send an [event](07-events.md),
+and `ctx.roots()`. If the client cannot do what a tool needs, the tool ends with an
+explanation. `ctx.can_ask` and `ctx.can_sample` tell in advance, and `ctx.max_text` is how
+many characters of a result there is room for.
 
 **Use what the server offers** with `ctx.read(address)`, `ctx.call(tool, ...)` and
 `ctx.fill(prompt, ...)`. They return a text with the data behind it, in `.data`. A tool that

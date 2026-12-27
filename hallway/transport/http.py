@@ -83,6 +83,10 @@ def is_loopback(host: str) -> bool:
     return host in ("localhost", "::1") or re.fullmatch(r"127\.\d+\.\d+\.\d+", host) is not None
 
 
+def _is_below(path: str, start: str) -> bool:
+    return path == start or path.startswith(f"{start}/")
+
+
 def decode_header_value(value: str) -> str:
     """Undo the ``=?base64?...?=`` encoding of mirrored header values."""
     match = _SENTINEL.fullmatch(value)
@@ -177,7 +181,7 @@ class HttpTransport(Transport):
         if path == self.path.rstrip("/"):
             return _McpExchange(client, request)
         for start, route in self.routes.items():
-            if path == start or path.startswith(f"{start}/"):
+            if _is_below(path, start):
                 return Exchange(client, request, route)
         return Exchange(client, request, None)
 
@@ -190,7 +194,7 @@ class HttpTransport(Transport):
         assert self.server is not None
         room = self.server.limits.max_message_bytes
         for start, more in self.rooms.items():
-            if request.path.startswith(f"{start}/") and self.check_token(request):
+            if _is_below(request.path, start) and self.check_token(request):
                 room = max(room, more)
         return room
 

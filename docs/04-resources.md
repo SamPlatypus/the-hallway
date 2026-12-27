@@ -31,7 +31,9 @@ its permissions.
 `documents:` is the folder with this name on every phone. `hallway share documents:` instead of
 the option shares it for good. [Mobile adaptation](06-mobile.md) describes both.
 
-For llama.cpp, put the same options into the file for `--mcp-servers-config`:
+`hallway chat --write notes=~/notes` lets a model on the phone use them: see
+[Chat](07-chat.md). If you start `llama-server` yourself, put the same options into the file
+for `--mcp-servers-config`:
 
 ```json
 {"mcpServers": {"phone": {"command": "hallway", "args": ["serve", "--write", "notes=/data/data/com.termux/files/home/notes", "--phone"]}}}

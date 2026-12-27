@@ -16,6 +16,7 @@ from hallway.chat.form import Call, write_call
 from hallway.device import question, termux
 from hallway.errors import RequestCancelled, ToolError
 from hallway.server.cancel import CancelToken
+from hallway.transport.rest import reply
 from tests.support import pretend_programs, wait_until
 from tests.test_07_chat import AgentCase
 
@@ -247,6 +248,25 @@ class Rest(ApiCase):
         self.assertEqual(found["messages"][0]["role"], "user")
         self.assertEqual(self.request("POST", "/api/prompts/greet", {}).status, 400)
         self.assertEqual(self.request("POST", "/api/prompts/x", {}).status, 404)
+
+    def test_an_address_of_the_application(self):
+        self.serve()
+        sizes = []
+
+        def shop(exchange):
+            sizes.append(len(exchange.request.body))
+            reply(exchange, {"tea": 3.5})
+
+        self.transport.routes["/shop"] = shop
+        self.transport.rooms["/shop"] = 6_000_000
+        for path in ("/shop", "/shop/tea"):
+            with self.subTest(path):
+                found = self.request("POST", path, "x" * 5_000_000)
+                self.assertEqual((found.status, found.json), (200, {"tea": 3.5}))
+        self.assertEqual(sizes, [5_000_000] * 2)
+        self.assertEqual(self.request("GET", "/shopping").status, 404)
+        refused = self.request("GET", "/shop", headers={"Authorization": "Bearer wrong-password"})
+        self.assertEqual(refused.status, 401)
 
     def test_long_lists(self):
         """They come in one piece, although MCP sends them in several."""
