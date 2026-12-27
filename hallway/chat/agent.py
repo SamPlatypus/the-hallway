@@ -68,7 +68,10 @@ _FAILED = (
     "try, tell me in one sentence that it did not work, and why."
 )
 _GIVE_UP = "{} has failed. Tell me in one sentence that it did not work, and why."
-_REFUSED = "No, I do not want that. Leave everything as it is, and answer in one short sentence."
+
+#: What the model finds as the result if the user has said no, and what the user hears.
+NOT_WANTED = "The user does not want this. Nothing was done."
+_NOT_DONE = "OK, I have not done that."
 
 #: Stands behind the pictures of a question. Otherwise a small model looks for them
 #: among the files, and opens the same one again, or a similar one.
@@ -402,8 +405,8 @@ class Agent:
                 yield Step(CALL, call=call)
                 obstacles.append((yield from self._use(call, tool, messages, cancel)))
             if any(obstacles):
-                # The model cannot do anything about it, and small ones would claim
-                # that they have done the work. So the user hears the reason itself.
+                # The model cannot do anything about it, and small ones claim that they
+                # have done the work. So this is the answer, and the user goes on.
                 text = "\n".join(dict.fromkeys(filter(None, obstacles)))
                 messages.append({"role": "assistant", "content": text})
                 yield Step(TEXT, before + text)
@@ -419,9 +422,8 @@ class Agent:
     ) -> Generator[Step, None, str]:
         """Carry out a call and add its result to the conversation.
 
-        Returns why that is not possible, if nobody could be asked for permission.
+        Returns what the user has to hear if this was not allowed.
         """
-        hint = _FAILED.format(call.name)
         refusal = obstacle = ""
         if tool is None:
             refusal = f"There is no tool {call.name}."
@@ -430,7 +432,7 @@ class Agent:
             if isinstance(answer, str):
                 refusal = obstacle = answer
             elif not answer:
-                refusal, hint = "The user does not want this. Nothing was done.", _REFUSED
+                refusal, obstacle = NOT_WANTED, _NOT_DONE
         if refusal:
             result = {"content": [{"type": "text", "text": refusal}], "isError": True}
         else:
@@ -444,7 +446,7 @@ class Agent:
         failed = bool(result.get("isError"))
         message: Message = {"role": "tool", "tool_call_id": call.id, "content": content}
         if failed and not obstacle:
-            message["hint"] = hint
+            message["hint"] = _FAILED.format(call.name)
         messages.append(message)
         yield Step(RESULT, _result_text(content), call=call, failed=failed)
         return obstacle

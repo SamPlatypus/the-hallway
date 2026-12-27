@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 _HARMLESS: dict[str, Any] = {"destructive": False, "open_world": False}
 #: Asks the user itself, so nobody else has to.
 _ASKS: dict[str, Any] = {"destructive": False, "open_world": True, "meta": {META_ASKS: True}}
+#: An error, because small models overlook this in a result, and say that it is done.
 _NO = "The user has not agreed. Nothing was done."
 
 #: Examples of times. Without one for tomorrow, a small model wrote a date, and a wrong one.
@@ -267,7 +268,7 @@ class Phone(Connector):
     def photo(self, ctx: Context, camera: Literal["back", "front"] = "back") -> str:
         """Takes a photo and saves it. The user has to agree."""
         if not ctx.confirm(f"Take a photo with the {camera} camera?"):
-            return _NO
+            raise ToolError(_NO)
         from ..device.paths import shorten
 
         cancel = request_of(ctx).cancel
@@ -299,7 +300,7 @@ class Phone(Connector):
         """Sends a text message (SMS). The user has to agree."""
         number = _phone_number(number)
         if not ctx.confirm(f"Send this text message to {number}?\n\n{text}"):
-            return _NO
+            raise ToolError(_NO)
         cancel = request_of(ctx).cancel
         termux.do("termux-sms-send", "-n", number, text=text, seconds=20, cancel=cancel)
         return f"The message to {number} is on its way."
@@ -309,7 +310,7 @@ class Phone(Connector):
         """Calls a telephone number. The user has to agree."""
         number = _phone_number(number)
         if not ctx.confirm(f"Call {number}?"):
-            return _NO
+            raise ToolError(_NO)
         termux.do("termux-telephony-call", number, seconds=20)
         return f"The phone calls {number}."
 

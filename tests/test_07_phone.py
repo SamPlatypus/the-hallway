@@ -691,21 +691,21 @@ class Phone(PhoneCase):
         self.set("camera", "")
         self.answers("Yes", "No")
         self.assertIn("Does another app use it?", self.complaint(client, "phone_photo"))
-        self.assertIn("has not agreed", self.text(client, "phone_photo"))
+        self.assertIn("has not agreed", self.complaint(client, "phone_photo"))
         self.assertEqual(len(os.listdir(folder)), 2)
 
     def test_what_reaches_other_people(self):
         client = self.ask(self.plugged(also=["sms", "call"]))
         number = "+49 170 (123) 45-67"
         self.answers("No", "Yes", "wipe", "Yes")
-        self.assertIn("not agreed", self.text(client, "phone_sms", number=number, text="Late"))
+        self.assertIn("not agreed", self.complaint(client, "phone_sms", number=number, text="Late"))
         self.assertEqual(self.calls(), [])
         self.text(client, "phone_sms", number=number, text="Late")
         self.assertEqual(self.calls(), ["termux-sms-send -n +491701234567: Late"])
         self.assertEqual(
             self.shown()[0]["content"], "Send this text message to +491701234567?\n\nLate"
         )
-        self.assertIn("not agreed", self.text(client, "phone_call", number="112"))
+        self.assertIn("not agreed", self.complaint(client, "phone_call", number="112"))
         self.assertEqual(self.text(client, "phone_call", number="112"), "The phone calls 112.")
         self.assertEqual(self.calls(), ["termux-telephony-call 112"])
         for wrong in ("123,456", "-x", "mum", ""):

@@ -15,7 +15,18 @@ import sys
 import threading
 import time
 
-from ..chat.agent import CALL, END, PROGRESS, READING, RESULT, TEXT, THOUGHT, Agent, Step
+from ..chat.agent import (
+    CALL,
+    END,
+    NOT_WANTED,
+    PROGRESS,
+    READING,
+    RESULT,
+    TEXT,
+    THOUGHT,
+    Agent,
+    Step,
+)
 from ..chat.approval import ALWAYS, NO, YES, Approval, ChatSettings
 from ..chat.attach import attach, names
 from ..chat.kept import Kept
@@ -278,8 +289,9 @@ class _Display:
             self._status(f"{amount}{step.text}" or f"{step.done:g}")
         elif step.kind == RESULT:
             self._begun = time.monotonic()
-            first = step.text.strip().partition("\n")[0]
-            self._line(f"  {first}", "yellow" if step.failed else "dim")
+            if step.text != NOT_WANTED:  # the user knows that
+                first = step.text.strip().partition("\n")[0]
+                self._line(f"  {first}", "yellow" if step.failed else "dim")
 
     def finish(self) -> None:
         self._clear()

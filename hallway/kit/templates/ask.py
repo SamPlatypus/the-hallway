@@ -7,7 +7,7 @@ import os
 import time
 from typing import Annotated
 
-from hallway import Context, Field, expand_path, tool
+from hallway import Context, Field, ToolError, expand_path, tool
 
 # The folder is called differently on phones and on computers, but this name
 # works everywhere. There are also documents:, pictures:, camera: and others.
@@ -37,7 +37,8 @@ def my_tool(
     # Newer apps run the function again from the start once the user has
     # answered. So first find out everything, then ask, then act.
     if not ctx.confirm(f"Delete {names}{more}?"):
-        return "The user does not want that. Nothing was deleted."
+        # An error, because small models overlook it in a result, and say that it is done.
+        raise ToolError("The user does not want that. Nothing was deleted.")
     for count, path in enumerate(old, 1):
         os.remove(path)
         ctx.progress(count, len(old), os.path.basename(path))

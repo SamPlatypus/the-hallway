@@ -152,7 +152,8 @@ that is wrong.
 `ctx.confirm("Delete 5 files?")` asks for permission. Clients of the current protocol
 repeat the whole call with the answer, so the function runs again from the start: first
 find out everything, then ask, then act. An answer counts only for exactly the question
-that was asked.
+that was asked. If the user says no, raise `ToolError("Nothing was deleted.")`: in an ordinary
+result, small models overlook that, and say that they have done it.
 
 **The model's memory is precious.** Results are cut after 20 000 characters, with a note
 that says so. `hallway check` tells how much of the model's memory each tool takes up in

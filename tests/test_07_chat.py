@@ -810,31 +810,59 @@ class Agents(AgentCase):
 
         def confirm(wanted, definition):
             asked.append((str(wanted), definition["name"]))
-            return {"a": True, "b": False}.get(wanted.arguments["what"], "Only on Sundays.")
+            return wanted.arguments["what"] == "a" or "Only on Sundays."
 
-        fake = self.model(call("look"), *[call("change", what=what) for what in "abc"], "All done")
+        fake = self.model(call("look"), *[call("change", what=what) for what in "ab"], "All done")
         agent = self.agent(fake, look, change, confirm=confirm)
         steps, _ = self.run_steps(agent, "Go")
         self.assertEqual(done, ["a"])
-        self.assertEqual([a[0] for a in asked], [f'change(what="{what}")' for what in "abc"])
+        self.assertEqual([a[0] for a in asked], [f'change(what="{what}")' for what in "ab"])
         self.assertEqual(
             [(s.text, s.failed) for s in steps if s.kind == "result"],
             [
                 ("I see", False),
                 ("changed", False),
-                ("The user does not want this. Nothing was done.", True),
                 ("Only on Sundays.", True),
             ],
         )
 
     def test_the_user_says_no(self):
+        """That is the end of it. Small models would say that they have done it."""
+
         def change() -> str:
             return "changed"
 
-        fake = self.model(call("change"), "Then not.")
+        fake = self.model(call("change"), "On which list, then?")
         agent = self.agent(fake, change, confirm=lambda call, tool: False)
-        self.assertEqual(agent.ask("Go"), "Then not.")
-        self.assertRegex(fake.asked()[-1], "Nothing was done.\n```\n\nNo, I do not want that.")
+        self.assertEqual(agent.ask("Go"), "OK, I have not done that.")
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(agent.ask("Not on this list."), "On which list, then?")
+        self.assertEqual(fake.asked()[-1], "Not on this list.")
+        said = [message["content"] for message in fake.requests[-1][2]["messages"][-3:-1]]
+        self.assertIn("The user does not want this. Nothing was done.", said[0])
+        self.assertEqual(said[1], "OK, I have not done that.")
+
+    def test_one_of_two(self):
+        def change(what: str) -> str:
+            return f"changed {what}"
+
+        def one(index, what):
+            function = {"name": "change", "arguments": json.dumps({"what": what})}
+            return {"tool_calls": [{"index": index, "id": what, "function": function}]}
+
+        for answers, said in (
+            ({"a": True, "b": False}, "OK, I have not done that."),
+            ({"a": False, "b": False}, "OK, I have not done that."),
+            ({"a": False, "b": "Not on Sundays."}, "OK, I have not done that.\nNot on Sundays."),
+        ):
+            with self.subTest(answers):
+                fake = self.model([one(0, "a"), one(1, "b")], "Done!", tools=True)
+                agent = self.agent(fake, change)
+                agent.confirm = lambda call, tool, answers=answers: answers[call.arguments["what"]]
+                steps, _ = self.run_steps(agent, "Go")
+                self.assertEqual("".join(s.text for s in steps if s.kind == "text"), said)
+                done = [s.text for s in steps if s.kind == "result" and not s.failed]
+                self.assertEqual(done, ["changed a"] if answers["a"] else [])
 
     def test_nobody_can_be_asked(self):
         """The user hears why. Small models would say that they have done it."""
