@@ -25,7 +25,7 @@ from hallway.config import Config
 from hallway.errors import HallwayError, RpcError
 from hallway.home import Home
 
-from .support import ServerCase, in_thread, python_command, wait_until
+from .support import ROOT, ServerCase, in_thread, python_command, wait_until
 from .test_03_cli import CommandCase
 
 SLOW = """
@@ -155,6 +155,23 @@ class Running(BackgroundCase):
         self.assertIsNone(background.status(self.home))
         self.assertTrue(os.path.exists(self.place.socket))  # it had no time to clean up
         self.assertNotEqual(self.start()["pid"], first)
+
+    def test_without_its_home(self):
+        """Somebody has deleted it. Then nobody could stop the server any more."""
+        script = os.path.join(self.tempdir(), "impatient.py")
+        with open(script, "w", encoding="utf-8") as file:
+            file.write(
+                f"import sys; sys.path.insert(0, {ROOT!r})\n"
+                "from hallway.background import daemon; daemon.LOOK_SECONDS = 0.1\n"
+                f"sys.exit(daemon.run({self.home!r}))"
+            )
+        with mock.patch.object(control, "command", return_value=[sys.executable, script]):
+            pid = self.start()["pid"]
+        time.sleep(0.5)
+        self.assertEqual(background.status(self.home)["pid"], pid)
+        os.rename(self.home, f"{self.home}.old")
+        lock = f"{self.home}.old/server.lock"
+        wait_until(lambda: holder(lock) is None, what="the end of the server")
 
     def test_running_calls_are_finished(self):
         self.start()

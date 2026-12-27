@@ -220,9 +220,11 @@ flowchart LR
 
 ## Decisions worth knowing
 
-**Nothing wakes the phone up.** The server has no timers. It waits for the kernel to report a
-message or a change of a file. In the measurement below, it did not wake up once in 8 seconds.
-Whatever is worth looking at, such as the battery, is looked at when a request arrives.
+**Nothing wakes the phone up.** The server waits for the kernel to report a message or a change
+of a file. In the measurement below, it did not wake up once in 8 seconds. Whatever is worth
+looking at, such as the battery, is looked at when a request arrives. There is one timer: every
+ten minutes the server sees whether its folder is still there, and ends if somebody has deleted
+it. A phone that sleeps does not wake up for such a timer.
 
 **A lock says that the server runs, and not a file with a number in it.** The kernel releases
 the lock when the process ends, however that happens. A file would stay behind, and the server

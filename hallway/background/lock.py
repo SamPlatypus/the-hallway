@@ -41,6 +41,10 @@ class Lock:
         self._fd = fd
         return True
 
+    def is_there(self) -> bool:
+        """Whether the file is still where others look for it."""
+        return self._fd is not None and _is_same(self._fd, self.path)
+
     def release(self) -> None:
         if self._fd is not None:
             os.close(self._fd)
@@ -54,12 +58,14 @@ class Lock:
 
     def _inherited(self) -> int | None:
         text = os.environ.pop(_VARIABLE, "")
-        try:
-            fd = int(text)
-            ours, theirs = os.fstat(fd), os.stat(self.path)
-        except (ValueError, OSError):
-            return None
-        return fd if (ours.st_dev, ours.st_ino) == (theirs.st_dev, theirs.st_ino) else None
+        return int(text) if text.isdigit() and _is_same(int(text), self.path) else None
+
+
+def _is_same(fd: int, path: str) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except OSError:
+        return False
 
 
 def _take(fd: int) -> bool:

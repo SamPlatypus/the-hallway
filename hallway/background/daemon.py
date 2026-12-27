@@ -33,6 +33,8 @@ _log = log.get("background")
 #: Set if this process has taken the wake lock.
 _AWAKE_VARIABLE = "HALLWAY_AWAKE"
 _LOCAL_CONNECTIONS = ("unix", "memory", "stdio")
+#: How often to look whether the home is still there.
+LOOK_SECONDS = 600.0
 
 
 def run(path: str | None = None, *, level: str | None = None) -> int:
@@ -109,8 +111,21 @@ class _Daemon:
         if event == "state" and data["state"] == "running":
             _log.info("running as process %d", os.getpid())
             self._report.done()
+            self.app.server.reactor.call(self._look)
             if self._settings["wake_lock"]:
                 self.app.server.pool.submit(self._stay_awake)
+
+    def _look(self) -> None:
+        """End if somebody has deleted the home.
+
+        Nobody could reach this server any more, or stop it with ``hallway stop``. It would
+        only need memory, and it may keep the phone awake.
+        """
+        if self._lock.is_there():
+            self.app.server.reactor.later(LOOK_SECONDS, self._look)
+        else:
+            _log.warning("stopping (%s was deleted)", self._home.path)
+            self.app.server.request_stop("its home was deleted")
 
     def _stay_awake(self) -> None:
         if _AWAKE_VARIABLE not in os.environ and self._call_termux("termux-wake-lock"):
