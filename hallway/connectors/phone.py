@@ -37,6 +37,8 @@ _HARMLESS: dict[str, Any] = {"destructive": False, "open_world": False}
 _ASKS: dict[str, Any] = {"destructive": False, "open_world": True, "meta": {META_ASKS: True}}
 _NO = "The user has not agreed. Nothing was done."
 
+#: Examples of times. Without one for tomorrow, a small model wrote a date, and a wrong one.
+_WHEN = "in 20 minutes, or: at 07:30, or: tomorrow at 18:00, or: on January 12 at 10:30"
 #: Whoever says "tomorrow" before this hour has not slept yet, and means today.
 _MORNING = 5
 _NUMBER = re.compile(r"\+?[0-9*#]{2,20}")
@@ -142,9 +144,7 @@ class Phone(Connector):
     def remind(
         self,
         ctx: Context,
-        when: Annotated[
-            str, Field("Such as: in 20 minutes, or: at 07:30, or: on January 12 at 10:30")
-        ],
+        when: Annotated[str, Field(f"Such as: {_WHEN}")],
         label: Annotated[str, Field("What it is for")] = "",
     ) -> str:
         """Timer, alarm clock and reminders, also for another day."""
@@ -498,11 +498,10 @@ def _begin_of(text: str, now: datetime.datetime) -> tuple[datetime.datetime, boo
         return now + datetime.timedelta(seconds=length), True
     day, at = moment_of(text, now)
     today = now.date()
+    if day not in (None, today) and at == (0, 0) and "00:00" in text:
+        at = None  # a model that knows of no time writes that
     if at is None and day in (None, today):
-        raise ToolError(
-            f"{text} is not clear. Write it like: in 20 minutes, or: at 07:30, or: on January 12 "
-            "at 10:30."
-        )
+        raise ToolError(f"{text} is not clear. Write it like: {_WHEN}.")
     is_later = at is not None and at > (now.hour, now.minute)
     means_today = now.hour < _MORNING and text.lower().split().count("tomorrow") > 0
     if day is None or (is_later and means_today and (day - today).days == 1):

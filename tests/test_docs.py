@@ -23,6 +23,28 @@ RUNNABLE = (
 )
 
 
+def documents() -> dict[str, str]:
+    """The path and the text of each document."""
+    docs = os.path.join(ROOT, "docs")
+    names = sorted(name for name in os.listdir(docs) if name.endswith(".md"))
+    found = {}
+    for path in [os.path.join(ROOT, "README.md"), *(os.path.join(docs, name) for name in names)]:
+        with open(path, encoding="utf-8") as file:
+            found[path] = file.read()
+    return found
+
+
+def headings(text: str) -> set[str]:
+    """What a link to a heading looks like on GitHub: ``the-phone`` for ``### The phone``."""
+    text = re.sub(r"^```.*?^```", "", text, flags=re.DOTALL | re.MULTILINE)
+    found: set[str] = set()
+    for title in re.findall(r"^#+ (.*)$", text, re.MULTILINE):
+        name = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+        count = sum(1 for other in found if re.fullmatch(rf"{re.escape(name)}(-\d+)?", other))
+        found.add(f"{name}-{count}" if count else name)
+    return found
+
+
 class Examples(unittest.TestCase):
     def test_python_blocks_run(self):
         for name in RUNNABLE:
@@ -40,13 +62,8 @@ class Examples(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stderr), (0, ""))
 
     def test_python_blocks_compile(self):
-        files = [os.path.join(ROOT, "README.md")]
-        docs = os.path.join(ROOT, "docs")
-        files += [os.path.join(docs, name) for name in os.listdir(docs) if name.endswith(".md")]
         count = 0
-        for path in files:
-            with open(path, encoding="utf-8") as file:
-                text = file.read()
+        for path, text in documents().items():
             for match in re.finditer(r"^```python\n(.*?)^```", text, re.DOTALL | re.MULTILINE):
                 line = text[: match.start()].count("\n") + 1
                 with self.subTest(file=os.path.basename(path), line=line):
@@ -55,26 +72,29 @@ class Examples(unittest.TestCase):
         self.assertGreater(count, 0)
 
     def test_settings(self):
-        """All of them are explained, and the example has no mistake."""
-        with open(os.path.join(ROOT, "docs", "06-mobile.md"), encoding="utf-8") as file:
-            text = file.read()
+        """All of them are explained somewhere, and the example has no mistake."""
+        texts = documents()
+        everything = "\n".join(texts.values())
         for key in keys():
-            self.assertIn(f"`{key}`", text)
+            with self.subTest(key):
+                self.assertIn(f"`{key}`", everything)
+        text = texts[os.path.join(ROOT, "docs", "06-mobile.md")]
         blocks = re.findall(r"^```json\n(.*?)^```", text, re.DOTALL | re.MULTILINE)
         [example] = [json.loads(block) for block in blocks if "folders" in block]
         self.assertEqual(Config(example).unknown, [])
 
     def test_links_lead_somewhere(self):
-        docs = os.path.join(ROOT, "docs")
-        files = [os.path.join(docs, name) for name in os.listdir(docs) if name.endswith(".md")]
-        for path in [os.path.join(ROOT, "README.md"), *files]:
-            with open(path, encoding="utf-8") as file:
-                text = file.read()
-            for target in re.findall(r"\]\(([^)#\s]+)", text):
-                if "://" not in target:
-                    with self.subTest(file=os.path.basename(path), target=target):
-                        full = os.path.join(os.path.dirname(path), target)
-                        self.assertTrue(os.path.exists(full))
+        texts = documents()
+        for path, text in texts.items():
+            for target in re.findall(r"\]\(([^)\s]+)", text):
+                if "://" in target:
+                    continue
+                name, _, heading = target.partition("#")
+                with self.subTest(file=os.path.basename(path), target=target):
+                    full = os.path.normpath(os.path.join(os.path.dirname(path), name))
+                    self.assertTrue(os.path.exists(full if name else path))
+                    if heading:
+                        self.assertIn(heading, headings(texts[full if name else path]))
 
 
 if __name__ == "__main__":

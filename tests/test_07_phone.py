@@ -549,8 +549,10 @@ class Phone(PhoneCase):
         answer = self.text(client, "phone_remind", when="at 7:30 pm")
         self.assertRegex(answer, r"^The alarm rings (today|tomorrow) at 19:30\.$")
         self.assertIn(f"--ei {extra}.HOUR 19 --ei {extra}.MINUTES 30", self.calls()[0])
-        for wrong in ("at 25:00", "90", "now()", "soon", "in 3 months", "tonight at 8", "today"):
-            text = "Write it like: in 20 minutes, or: at 07:30, or: on January 12 at 10:30."
+        for wrong in ("at 25:00", "90", "now()", "soon", "in 3 months", "later tonight", "today"):
+            text = (
+                "Write it like: in 20 minutes, or: at 07:30, or: tomorrow at 18:00, or: on January"
+            )
             self.assertIn(text, self.complaint(client, "phone_remind", when=wrong))
 
     def test_reminders_for_another_day(self):
@@ -599,6 +601,11 @@ class Phone(PhoneCase):
             ("in 36 hours", "25 08:00", "12-26 20:00"),
             ("in 2 days", "25 08:00", "12-27"),
             ("in 2 days at noon", "25 08:00", "12-27 12:00"),
+            # What a model writes if it knows of no time
+            ("on January 5 at 00:00", "25 08:00", "01-05"),
+            ("on January 5 at midnight", "25 08:00", "01-05 00:00"),
+            ("this evening", "25 18:05", "12-25 20:00"),
+            ("in the evening", "25 18:05", "12-26 18:00"),
         ):
             with self.subTest(text, now=now):
                 self.assertEqual(begin(text, now), expected)
@@ -607,6 +614,7 @@ class Phone(PhoneCase):
             ("2026-12-25 07:00", "25 08:00", "It is 08:00 already"),
             ("2026-12-24 07:00", "25 08:00", "2026-12-24 is over. Today is 2026-12-25."),
             ("today", "25 08:00", "not clear"),
+            ("this afternoon at 3", "25 18:05", "It is 18:05 already"),
         ):
             with self.subTest(text, now=now), self.assertRaisesRegex(ToolError, problem):
                 begin(text, now)
@@ -767,6 +775,9 @@ class Times(unittest.TestCase):
             ("45 Sekunden", 45),
             ("1 day", 86400),
             ("in 2 weeks", 1209600),
+            ("in two hours", 7200),
+            ("twenty-five minutes", 1500),
+            ("one hour and forty five minutes", 6300),
             ("00:09:30", 570),
             ("0 seconds", 0),
         ):
@@ -841,13 +852,42 @@ class Times(unittest.TestCase):
             ("at 19:30", "None", (19, 30)),
             ("at 8", "None", (8, 0)),
             ("Sunday at midnight", "2026-12-27", (0, 0)),
+            ("next week", "2026-12-28", None),
+            ("next month at 9", "2027-01-01", (9, 0)),
+            ("on the weekend", "2026-12-26", None),
+            ("in two weeks", "2027-01-08", None),
+            # Parts of the day
+            ("tonight at 8", "2026-12-25", (20, 0)),
+            ("at 8 tonight", "2026-12-25", (20, 0)),
+            ("tomorrow evening at 7", "2026-12-26", (19, 0)),
+            ("tomorrow at 6:30 in the morning", "2026-12-26", (6, 30)),
+            ("this afternoon at 3 pm", "2026-12-25", (15, 0)),
+            ("8 in the evening", "None", (20, 0)),
+            ("Saturday night at 9", "2026-12-26", (21, 0)),
+            ("Saturday night at 1", "2026-12-27", (1, 0)),
+            ("tonight at 12", "2026-12-26", (0, 0)),
+            ("at 2 at night", "None", (2, 0)),
+            ("this evening", "2026-12-25", (18, 0)),
+            ("tomorrow morning", "2026-12-26", (8, 0)),
+            ("in the morning", "None", (8, 0)),
+            ("this morning", "2026-12-25", (10, 0)),
         ):
             with self.subTest(text):
                 found = moment_of(text, now)
                 self.assertEqual((str(found[0]), found[1]), (day, at))
+        for hour, text, day, at in (
+            (0, "tonight at 2", "2026-12-25", (2, 0)),
+            (3, "tonight at 2", "2026-12-26", (2, 0)),
+            (18, "this evening", "2026-12-25", (20, 0)),
+            (23, "this evening", "2026-12-25", (18, 0)),  # over, and whoever asks has to say so
+        ):
+            with self.subTest(text, hour=hour):
+                found = moment_of(text, now.replace(hour=hour, minute=30))
+                self.assertEqual((str(found[0]), found[1]), (day, at))
         for text in (
             *("", "at", "soon", "90", "25:00", "Tuesday at 25:00", "Tuesday 10", "10:30 11:30"),
-            *("12.01. 10:30", "12.01.2027 10:30", "1/12 at 8", "tonight at 8"),
+            *("12.01. 10:30", "12.01.2027 10:30", "1/12 at 8", "this week", "later tonight"),
+            *("morning at 25:00", "every morning", "week"),
         ):
             with self.subTest(text):
                 self.assertEqual(moment_of(text, now), (None, None))

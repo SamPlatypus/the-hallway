@@ -15,7 +15,7 @@ Plugged in: phone (phone)
   phone_notify      Shows a notification on the phone.
   phone_speak       Says something aloud.
   phone_flashlight  Turns the flashlight on or off.
-  phone_remind      Timer, alarm clock and reminders: rings after some time or at a time of day.
+  phone_remind      Timer, alarm clock and reminders, also for another day.
   phone_copy        Copies a text, so that the user can paste it into any app.
   phone_open        Opens a web page, a place on the map or a file in its app.
   phone_share       Shows the apps that can take a text or a file. The user picks one and sends it.
@@ -85,11 +85,22 @@ you have [shared](04-resources.md).
 | `phone.wifi` | `connected`, `name` |
 | `phone.notification` | `app`, `title`, `text` of each new one, except those of Termux |
 
+`remind` takes a text, as people say it:
+
+| Such as | What happens |
+| --- | --- |
+| `in 20 minutes`, `1 h 30 min`, `in half an hour` | The clock app starts a timer |
+| `at 07:30`, `at 8 in the evening`, `tomorrow morning`, `at midnight` | The clock app sets an alarm, as long as it is within the next 24 hours, which is all that it knows |
+| `on Tuesday at 10:30`, `January 12`, `in 3 days`, `next week` | The calendar shows a new entry. **You have to save it** |
+
+A part of a day without a time means 8:00, 13:00, 18:00 or 20:00 (morning, afternoon, evening,
+night). A day without a time becomes an entry for the whole day.
+
 Android asks for permissions the first time, and some of them are special:
 
-* Timers, alarms, web pages and files are opened by Termux, and what is shared is shown by
-  Termux:API. Android 10 and later only allow that from the background if the app has the
-  permission *Display over other apps*. If it is missing, the tool says so.
+* Timers, alarms, entries for the calendar, web pages and files are opened by Termux, and what is
+  shared is shown by Termux:API. Android 10 and later only allow that from the background if the
+  app has the permission *Display over other apps*. If it is missing, the tool says so.
 * Events about notifications need the *notification access* for Termux:API.
 * The name of the Wi-Fi network needs the permission for the *location*.
 
@@ -422,11 +433,16 @@ its own source.
 A model cannot send your notes somewhere by accident. What a program does that you have plugged
 in is up to that program.
 
-**One tool for timers and alarms.** It takes a text, such as `in 20 minutes` or `at 07:30`. With
-two tools, Gemma 3 with 4 billion parameters set the alarm clock for "Remind me in 20 minutes",
-and to a time that it had made up. With one, it did the right thing for 14 of 15 requests instead
-of 11 or 12. Numbers for hours, minutes and seconds were worse than a text as well: 9 minutes
-became 9 seconds.
+**One tool for timers, alarms and the calendar.** It takes a text, such as `in 20 minutes` or `at
+07:30`. With two tools, Gemma 3 with 4 billion parameters set the alarm clock for "Remind me in 20
+minutes", and to a time that it had made up. With one, it did the right thing for 14 of 15 requests
+instead of 11 or 12. Numbers for hours, minutes and seconds were worse than a text as well: 9
+minutes became 9 seconds. The model often repeats what the user has said, so the tool understands
+`this evening` and `on Saturday night at 9`, and it matters which examples it is shown: before
+`tomorrow at 18:00` was among them, "tomorrow at 6 in the morning" became January 1. Of 30 requests
+in all kinds of words, 26 lead to the right thing now. The others: two for more than one alarm
+("every day at 8"), and two without a word such as *remind*, *timer* or *alarm* ("Let me know in 45
+seconds").
 
 Measured on a computer, as a tool of a Hallway server that is plugged into another one:
 
@@ -445,7 +461,10 @@ Measured on a computer, as a tool of a Hallway server that is plugged into anoth
   what you trust.
 * The phone connector was written after the source code of Termux:API and tried with stand-ins
   for its programs. That it does the right thing on a real phone still has to be checked, above
-  all timers and alarms (each clock app is different) and the buttons in notifications.
+  all timers, alarms and entries for the calendar (each app is different) and the buttons in
+  notifications.
+* An alarm rings once. For "every day at 8" there is the clock app itself, or a [`clock`
+  connector](#a-folder-and-a-clock) with a plugin that shows a notification.
 * Without a flash, the flashlight only shows a message on the screen, and the model believes that
   it has worked. Whether an SMS has arrived is not known either.
 * The old HTTP transport of MCP with two addresses (HTTP+SSE) is not supported. Neither are
