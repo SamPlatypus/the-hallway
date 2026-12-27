@@ -244,7 +244,14 @@ class Questions(ChatCase):
         self.succeed("chat", "Hi")
         self.assertIn("You are a pirate.", fake.requests[-1][2]["messages"][0]["content"])
         self.succeed("chat", "Hi", "--system", "You are a poet.")
-        self.assertIn("You are a poet.", fake.requests[-1][2]["messages"][0]["content"])
+        body = fake.requests[-1][2]
+        self.assertIn("You are a poet.", body["messages"][0]["content"])
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.succeed("config", "model_thinks", "on")
+        self.succeed("chat", "Hi")
+        body = fake.requests[-1][2]
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
 
     def test_piped_text(self):
         fake = self.model("Short")
@@ -445,6 +452,18 @@ class Conversations(ChatCase):
             self.assertTrue(fake.asked()[-1].endswith("Say hello to Ada."))
         screen.type("/nothing\n")
         screen.wait_for("there is no command and no prompt nothing")
+        screen.wait_for("> ")
+        fake.answers = [[{"reasoning_content": "Well, let me see."}, {"content": "Fine"}]]
+        screen.type("/think\n")
+        screen.wait_for("it thinks before it answers now")
+        screen.wait_for("> ")
+        screen.type("How are you?\n")
+        screen.wait_for("thinking, 4 words so far")
+        screen.wait_for("Fine")
+        self.assertIn("chat_template_kwargs", fake.requests[-1][2])
+        screen.wait_for("> ")
+        screen.type("/think\n")
+        screen.wait_for("It answers at once again")
         screen.wait_for("> ")
         screen.type("/exit\n")
         self.assertEqual(screen.process.wait(10), 0)

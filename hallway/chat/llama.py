@@ -89,6 +89,7 @@ def command(
     port: int,
     context: int = 0,
     tools: bool = True,
+    thinks: bool = False,
     known: Collection[str],
     more: Sequence[str] = (),
 ) -> list[str]:
@@ -119,6 +120,8 @@ def command(
         options["--threads"] = len(cores)
     if model.leaves_tools_out:
         options["--chat-template-file"] = template()
+    if not thinks:
+        options["--reasoning"] = "off"  # its page in the browser can still ask for it
     if tools:
         options["--mcp-servers-config"] = _servers(home)
         # Every app on the phone can reach the port, and so the tools.

@@ -45,7 +45,8 @@ if TYPE_CHECKING:
     Confirm = Callable[[Call, Tool], bool | str]
 
 #: The kinds of steps.
-READING, TEXT, CALL, PROGRESS, RESULT, END = "reading", "text", "call", "progress", "result", "end"
+READING, THOUGHT, TEXT, CALL = "reading", "thought", "text", "call"
+PROGRESS, RESULT, END = "progress", "result", "end"
 
 INTRODUCTION = "You are a helpful assistant on the user's phone."
 _RULES = """Rules:
@@ -86,6 +87,8 @@ class Step:
 
     ``reading``
         The model reads. ``done`` of ``total`` tokens are finished.
+    ``thought``
+        The model thinks before it answers. The next piece of that is ``text``.
     ``text``
         The next piece of the answer is ``text``.
     ``call``
@@ -277,13 +280,14 @@ class Agent:
 
         Empty if it is not needed, or if this is not llama-server.
         """
-        about = (self.opening(), tools)
+        about = (self.opening(), tools, self.model.thinks)
         if self._kept is None or self._known[0] == about:
             return self._known[1]
         texts = []
         for word in ("Anything", "Something else"):
             question: Message = {"role": "user", "content": word}
             request = self._form.request(about[0], tools, [question], situation=word, rules=_RULES)
+            request = self.model.usual({**self.options, **request})
             try:
                 answer = self.model.post("/apply-template", request)
             except ToolError:
@@ -322,6 +326,9 @@ class Agent:
                 progress = event.get("prompt_progress")
                 if progress:
                     yield _reading(progress)
+                thought = _thought_in(event)
+                if thought:
+                    yield Step(THOUGHT, thought)
                 text = reading.take(event)
                 if text:
                     yield Step(TEXT, before + text)
@@ -345,6 +352,10 @@ class Agent:
                 # without another tool, it says what it knows.
                 rounds = self.max_rounds
                 continue
+            if not calls and not reading.text and not before and messages[-1]["role"] == "tool":
+                # It thinks that there is nothing more to say, once a tool has done the work.
+                reading.text = _result_text(messages[-1]["content"])
+                yield Step(TEXT, reading.text)
             messages.append(_spoken(reading, calls, len(messages)))
             if not calls:
                 yield Step(END, reading.reason)
@@ -381,8 +392,8 @@ class Agent:
                     result = step
         content = self._content(result)
         messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
-        text = content if isinstance(content, str) else content[0]["text"]
-        yield Step(RESULT, text, call=call, failed=bool(result.get("isError")))
+        failed = bool(result.get("isError"))
+        yield Step(RESULT, _result_text(content), call=call, failed=failed)
 
     def _refusal(self, call: Call, tool: Tool | None) -> str:
         """Why a tool must not be used. Empty if it may."""
@@ -515,8 +526,19 @@ def _progress(events: Iterable[dict[str, Any]]) -> Iterator[Step]:
             yield _reading(progress)
 
 
+def _thought_in(event: dict[str, Any]) -> str:
+    """What a model thinks in one piece of its answer."""
+    deltas = (choice.get("delta") or {} for choice in event.get("choices") or ())
+    return "".join(str(delta.get("reasoning_content") or "") for delta in deltas)
+
+
 def _reading(progress: dict[str, Any]) -> Step:
     return Step(READING, done=progress.get("processed", 0), total=progress.get("total", 0))
+
+
+def _result_text(content: Any) -> str:
+    """What a tool has said, without the pictures."""
+    return str(content if isinstance(content, str) else content[0]["text"])
 
 
 def _spoken(reading: Reading, calls: list[Call], number: int) -> Message:

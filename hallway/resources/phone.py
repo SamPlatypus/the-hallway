@@ -112,12 +112,13 @@ def phone_status() -> str:
         lines.append("Battery: unknown")
     memory = facts.memory()
     if memory:
+        # "2 GB of 8 GB available" is read as 8 GB by some small models.
         available, total = memory.get("available", 0), memory.get("total", 0)
-        lines.append(f"Memory: {size_text(available)} of {size_text(total)} available")
+        lines.append(f"Memory: {size_text(available)} available ({size_text(total)} in all)")
     names = {"own": "Storage", "shared": "Shared storage", "card": "Memory card"}
     seen = set()
     for name, sizes in facts.storage().items():
-        text = f"{size_text(sizes['free'])} of {size_text(sizes['total'])} free"
+        text = f"{size_text(sizes['free'])} free ({size_text(sizes['total'])} in all)"
         if text not in seen:  # usually both are on the same device
             lines.append(f"{names[name]}: {text}")
         seen.add(text)

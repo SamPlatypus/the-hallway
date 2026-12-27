@@ -51,6 +51,7 @@ def llama(options: argparse.Namespace) -> int:
         port=urlsplit(url).port or 80,
         context=room,
         tools=not options.no_tools,
+        thinks=bool(Config.read(home.config)["model_thinks"]),
         known=server.known_options(program),
         more=options.more,
     )

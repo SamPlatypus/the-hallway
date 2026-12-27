@@ -12,6 +12,7 @@ from hallway.chat import form
 from hallway.chat.agent import Agent, _recent, _size
 from hallway.chat.form import Call, Native, Written
 from hallway.chat.grammar import Rules, literal
+from hallway.chat.kept import Kept
 from hallway.errors import RequestCancelled, ToolError
 from hallway.server.cancel import CancelToken
 from tests.gbnf import Grammar
@@ -496,6 +497,47 @@ class Agents(AgentCase):
         progress = [(s.done, s.total) for s in steps if s.kind == "reading"]
         self.assertEqual(progress, [(3, 9), (3, 9)])
         self.assertIn("add", repr(steps))
+
+    def test_says_nothing_more(self):
+        """Then what the tool has said is the answer. A script would get an empty text."""
+
+        def switch(on: bool) -> str:
+            return f"It is {'on' if on else 'off'} now."
+
+        agent = self.agent(self.model(call("switch", on=True), "", "Fine"), switch)
+        self.assertEqual(agent.ask("On!"), "It is on now.")
+        self.assertEqual(agent.messages[-1]["content"], "It is on now.")
+        self.assertEqual(agent.ask("Good?"), "Fine")
+        # What it has said before the call is enough.
+        agent = self.agent(self.model("OK. " + call("switch", on=False), ""), switch)
+        self.assertEqual(agent.ask("Off!"), "OK. ")
+        self.assertEqual(self.agent(self.model("")).ask("Hi"), "")
+
+    def test_thinking(self):
+        """Only if somebody wants it, because it takes long."""
+        fake = self.model(
+            [{"reasoning_content": "Let me "}, {"reasoning_content": "see."}, {"content": "Hi"}]
+        )
+        asked = []
+        fake.pages["/apply-template"] = lambda body: asked.append(body) or (200, {"prompt": "x"})
+        for thinks, options, expected in (
+            (False, {}, ("none", None)),
+            (True, {}, (None, {"enable_thinking": True})),
+            (False, {"reasoning_effort": "low"}, ("low", None)),
+            (False, {"chat_template_kwargs": {"a": 1}}, (None, {"a": 1})),
+        ):
+            with self.subTest(thinks=thinks, **options):
+                kept = Kept(LocalModel(fake.url), self.tempdir())
+                agent = self.agent(fake, options=options, kept=kept)
+                agent.model.thinks = thinks
+                steps, _ = self.run_steps(agent, "Hello")
+                # What it reads first is the same in both.
+                for body in (fake.requests[-1][2], asked[-1]):
+                    found = body.get("reasoning_effort"), body.get("chat_template_kwargs")
+                    self.assertEqual(found, expected)
+                said = [(s.kind, s.text) for s in steps if s.kind != "reading"]
+                self.assertEqual(said[:2], [("thought", "Let me "), ("thought", "see.")])
+                self.assertEqual("".join(text for kind, text in said if kind == "text"), "Hi")
 
     def test_native_calls(self):
         """A model that was trained for tools may ask for two at once."""

@@ -171,7 +171,10 @@ class Manifest:
                 except (HallwayError, OSError) as exc:
                     shared.problem = problems[shared.label] = str(exc)
         settings: dict[str, tuple[Callable[..., None], tuple[Any, ...]]] = {
-            "model": (self._set_model, (config["model"], config["model_key"])),
+            "model": (
+                self._set_model,
+                (config["model"], config["model_key"], config["model_thinks"]),
+            ),
             "builtin": (self._set_builtin, (config["builtin"],)),
             "instructions": (self._set_instructions, (config["instructions"],)),
             "ask_by_notification": (
@@ -215,7 +218,7 @@ class Manifest:
         headers = {name: fill_in(value) for name, value in options.pop("headers", {}).items()}
         return share.api(headers=headers, **options).name
 
-    def _set_model(self, model: str | bool, key: str | None) -> None:
+    def _set_model(self, model: str | bool, key: str | None, thinks: bool) -> None:
         self._app.use_model(None if model is False else model_of(self.config, self._home))
 
     def _set_builtin(self, wanted: bool) -> None:
@@ -249,7 +252,8 @@ def model_of(config: Config, home: Home) -> LocalModel:
     # Others could see a password among the arguments of a program.
     password = fill_in(key) if key else os.environ.get("HALLWAY_MODEL_KEY", "")
     address = url if isinstance(url, str) else DEFAULT_URL
-    return LocalModel(address, key=password, key_file=home.model_key)
+    thinks = bool(config["model_thinks"])
+    return LocalModel(address, key=password, key_file=home.model_key, thinks=thinks)
 
 
 def _key(kind: str, options: dict[str, Any]) -> str:

@@ -20,7 +20,7 @@ from ..protocol import jsonrpc
 from ..server.cancel import CancelToken
 from ..transport.http1 import HttpError
 from ..transport.rest import body_of, reply
-from .agent import CALL, END, READING, RESULT, TEXT, Agent, Step
+from .agent import CALL, END, READING, RESULT, TEXT, THOUGHT, Agent, Step
 from .approval import Approval
 from .kept import Kept
 
@@ -44,11 +44,13 @@ _MAX_OPENINGS = 16
 _MAX_BYTES = 32 * 1024 * 1024
 #: What an app may decide about the model.
 _OPTIONS = (
+    "chat_template_kwargs",
     "frequency_penalty",
     "logit_bias",
     "max_tokens",
     "min_p",
     "presence_penalty",
+    "reasoning_effort",
     "repeat_penalty",
     "seed",
     "stop",
@@ -346,7 +348,9 @@ class _Answer:
 
 
 def _thought(step: Step) -> str:
-    """What the user may see of the use of tools."""
+    """What the user may see of the way to the answer."""
+    if step.kind == THOUGHT:
+        return step.text
     if step.kind == CALL:
         return f"{step.call}\n"
     if step.kind == RESULT and step.failed:

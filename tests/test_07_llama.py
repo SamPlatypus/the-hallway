@@ -183,6 +183,7 @@ class Commands(ServerCase):
             *("--cache-ram", "--slot-save-path", "--threads", "--chat-template-file"),
             "--sleep-idle-seconds",
             *("--mcp-servers-config", "--api-key-file", "--swa-full", "--no-repack"),
+            "--reasoning",
         }
         self.memory = {"total": 12_000_000_000}
         patch = mock.patch.object(llama.facts, "memory", side_effect=lambda: self.memory)
@@ -208,6 +209,8 @@ class Commands(ServerCase):
         self.assertEqual(options["--parallel"], "1")
         self.assertEqual(options["--ctx-size"], "8192")
         self.assertEqual(options["--sleep-idle-seconds"], "600")
+        self.assertEqual(options["--reasoning"], "off")
+        self.assertNotIn("--reasoning", self.command(thinks=True))
         self.assertEqual(options["--threads"], "4")
         self.assertTrue(os.path.isfile(options["--chat-template-file"]))
         self.assertEqual(options["--api-key-file"], self.home.model_key)
@@ -507,6 +510,7 @@ import sys
 sys.path.insert(0, {root!r})
 if "--help" in sys.argv:
     print("--model --port --ctx-size --mcp-servers-config --api-key-file --slot-save-path")
+    print("--reasoning")
     sys.exit()
 print("loading", *sys.argv[1:], flush=True)
 {more}
@@ -586,6 +590,9 @@ class Llama(ChatCase):
         self.assertIn("--ctx-size 4096", text)
         self.assertRegex(text, "--threads 3$")
         self.assertIn("--port 8080", text)
+        self.assertIn("--reasoning off", text)
+        self.succeed("config", "model_thinks", "on")
+        self.assertNotIn("--reasoning", self.succeed("llama", "--print"))
         self.succeed("config", "model", "http://localhost:8123")
         self.assertIn("--port 8123", self.succeed("llama", "--print"))
         self.succeed("config", "model", "http://192.168.1.5:9000")

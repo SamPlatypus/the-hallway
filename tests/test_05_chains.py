@@ -219,6 +219,7 @@ class Models(ModelCase):
                 ],
                 "stream": True,
                 "return_progress": True,
+                "reasoning_effort": "none",
                 "max_tokens": 50,
                 "stop": ["\n"],
                 "temperature": 0,

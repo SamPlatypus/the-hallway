@@ -122,6 +122,11 @@ SETTINGS = _group(
             "default": False,
         },
         "model_key": _text("The password of the model. $NAME takes it from a variable"),
+        "model_thinks": _switch(
+            "Whether the model may think before it answers, if it can. That takes a phone a "
+            "minute or more",
+            False,
+        ),
         "ask_by_notification": _switch(
             "Whether the question of a tool becomes a notification if the app in use cannot "
             "show it",

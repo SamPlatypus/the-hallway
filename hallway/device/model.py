@@ -59,7 +59,8 @@ class LocalModel(LocalService):
     ``url`` is where it can be reached, and ``key`` its password, if it has one.
     Without a ``key`` it is what the ``key_file`` contains, as soon as there is
     such a file. A ``model`` has to be named only if there are several.
-    ``seconds`` is how long it may be silent.
+    ``seconds`` is how long it may be silent, and ``thinks`` whether it may think
+    before it answers, if it can. A phone needs a minute or more for that.
     """
 
     def __init__(
@@ -71,6 +72,7 @@ class LocalModel(LocalService):
         model: str = "",
         seconds: float = SECONDS,
         headers: Mapping[str, str] | None = None,
+        thinks: bool = False,
     ) -> None:
         super().__init__("The language model", url, headers)
         self.base = self.base.removesuffix("/v1")
@@ -79,6 +81,7 @@ class LocalModel(LocalService):
         self._key_file = "" if key else key_file
         self.model = model
         self.seconds = seconds
+        self.thinks = thinks
 
     def about(self, seconds: float = 3.0) -> dict[str, Any]:
         """What the server of the model says about it.
@@ -235,7 +238,20 @@ class LocalModel(LocalService):
         Whoever stops asking for more ends the request, so that the model does not
         go on for nothing. Raises the same errors as :meth:`generate`.
         """
-        return self.stream("/v1/chat/completions", request, cancel=cancel)
+        return self.stream("/v1/chat/completions", self.usual(request), cancel=cancel)
+
+    def usual(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The request together with what this model hears in every chat.
+
+        A model that has learned to think does so for the shortest question. Its thoughts
+        also count for ``max_tokens``, so that there might be no answer at all.
+        """
+        if "chat_template_kwargs" in request or "reasoning_effort" in request:
+            return request
+        if self.thinks:
+            # Not every server lets a model think if nobody asks for it.
+            return {"chat_template_kwargs": {"enable_thinking": True}, **request}
+        return {"reasoning_effort": "none", **request}
 
     def stream(
         self, path: str, request: dict[str, Any], *, cancel: CancelToken | None = None

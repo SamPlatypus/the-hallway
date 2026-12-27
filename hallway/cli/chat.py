@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from ..chat.agent import CALL, END, PROGRESS, READING, RESULT, TEXT, Agent, Step
+from ..chat.agent import CALL, END, PROGRESS, READING, RESULT, TEXT, THOUGHT, Agent, Step
 from ..chat.approval import ALWAYS, NO, YES, Approval, ChatSettings
 from ..chat.attach import attach, names
 from ..chat.kept import Kept
@@ -45,6 +45,7 @@ Ask anything. The model uses the tools when it needs them.
   /tools           what the model can use
   /files TEXT      which files there are, or only those with this in their name
   /clear           forget what was said, and begin a new conversation
+  /think           let it think before it answers, which takes longer (again: stop)
   /voice           speak instead of typing, and hear the answers (again: stop)
   /exit            or Ctrl+D
   Ctrl+C           stops an answer"""
@@ -240,6 +241,7 @@ class _Display:
         self._is_watched = sys.stderr.isatty()
         self._has_status = False
         self._begun = time.monotonic()
+        self._thoughts = ""
         self.text = ""
         self.reason = ""
 
@@ -255,6 +257,9 @@ class _Display:
         elif step.kind == READING:
             if time.monotonic() - self._begun > _PATIENCE and step.total:
                 self._status(f"reading {step.done / step.total:.0%}")
+        elif step.kind == THOUGHT:
+            self._thoughts += step.text
+            self._status(f"thinking, {len(self._thoughts.split())} words so far")
         elif step.kind == CALL:
             self._line(f"→ {step.call}")
         elif step.kind == PROGRESS:
@@ -411,6 +416,14 @@ class _Talk:
         self._agent.messages.clear()
         print(styled("A new conversation.", "dim"))
 
+    def _do_think(self, _: str) -> None:
+        model = self._agent.model
+        model.thinks = not model.thinks
+        if model.thinks:
+            print("If it can, it thinks before it answers now. That takes longer.")
+        else:
+            print("It answers at once again.")
+
     def _do_voice(self, _: str) -> None:
         self._voice = not self._voice
         if self._voice:
@@ -554,7 +567,7 @@ class _Talk:
     def _complete(self, word: str) -> list[str]:
         """What the Tab key offers for the beginning of a word."""
         if word.startswith("/"):
-            commands = ["clear", "exit", "files", "help", "tools", "voice"]
+            commands = ["clear", "exit", "files", "help", "think", "tools", "voice"]
             commands += [each["name"] for each in self._agent.client.list_prompts()]
             return [f"/{each} " for each in commands if each.startswith(word[1:])]
         if word.startswith("@"):
