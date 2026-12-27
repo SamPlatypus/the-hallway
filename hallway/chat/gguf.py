@@ -28,6 +28,8 @@ _ARCHITECTURE, _TEMPLATE = "general.architecture", "tokenizer.chat_template"
 _ALIGNMENT = "general.alignment"
 #: A table with a row for each word, and half of a small Gemma 4. A token needs one row.
 _TABLE = "per_layer_token_embd.weight"
+#: How many numbers a file for pictures uses for each part of a picture.
+_SEEN_WIDTH = "clip.vision.projection_dim"
 #: What says how much memory a conversation needs.
 _MEMORY = (
     "attention.head_count",
@@ -67,6 +69,9 @@ class ModelFile:
         layers = about["block_count"] - about["attention.shared_kv_layers"]
         #: How many bytes llama.cpp needs at most to remember a token. 0 if it is unknown.
         self.token_bytes = layers * (about["attention.head_count_kv"] or heads) * both * 2
+        #: The file that lets it see pictures, if it shall. See :meth:`find_eyes`.
+        self.eyes = ""
+        self._width = about["embedding_length"]
 
     @property
     def name(self) -> str:
@@ -80,6 +85,29 @@ class ModelFile:
         same way. The tools would be dropped without a word.
         """
         return "<start_of_turn>" in self.template and "tools" not in self.template
+
+    def find_eyes(self) -> str:
+        """The path of a file next to it that lets it see pictures. Empty if there is none.
+
+        llama.cpp downloads such files together with the models. There may be some for other
+        models as well, which hand over what they see in another size. Of those that fit, the
+        smallest is good enough, and needs the least memory.
+        """
+        folder = os.path.dirname(os.path.abspath(self.path))
+        found = []
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if _EYES in name.lower() and name.lower().endswith(".gguf") and self._fits(path):
+                found.append((os.path.getsize(path), path))
+        return min(found, default=(0, ""))[1]
+
+    def _fits(self, path: str) -> bool:
+        try:
+            with open(path, "rb") as file:
+                facts, _ = _read(file.fileno(), os.path.getsize(path))
+        except (OSError, ValueError, struct.error):
+            return False
+        return bool(self._width) and facts.get(_SEEN_WIDTH) == self._width
 
 
 def _read(fd: int, size: int) -> tuple[dict[str, Any], int]:
@@ -162,7 +190,7 @@ _FOLDERS = (
     ("downloads:", 2),
     ("documents:", 2),
 )
-#: Further parts of a model, and what makes a model see.
+#: Further parts of a model, and what lets a model see.
 _NOT_FIRST = "-of-"
 _EYES = "mmproj"
 

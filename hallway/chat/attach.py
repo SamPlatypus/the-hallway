@@ -56,7 +56,10 @@ def attach(question: str, client: Client, *, room: int, images: bool = False) ->
             if block["type"] != "image":
                 continue
             if not images:
-                raise ToolError(f"This model cannot see images such as {name}")
+                raise ToolError(
+                    f"The model cannot see {name}. Some can, if they are started with: "
+                    "hallway llama --pictures"
+                )
             url = f"data:{block['mimeType']};base64,{block['data']}"
             pictures.append({"type": "text", "text": f"{name}:"})
             pictures.append({"type": "image_url", "image_url": {"url": url}})

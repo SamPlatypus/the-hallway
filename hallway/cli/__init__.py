@@ -251,6 +251,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     llama.add_argument("--chat", action="store_true", help="talk with it here, and end it then")
     llama.add_argument(
+        "--pictures", action="store_true", help="let it see pictures, for up to 1 GB more memory"
+    )
+    llama.add_argument(
         "--port", metavar="PORT", type=int, help="where it can be reached (default: 8080)"
     )
     llama.add_argument(

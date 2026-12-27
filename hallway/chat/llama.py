@@ -50,6 +50,10 @@ CACHE_MB = 0
 #: question brings it back. Some gigabytes that nobody uses are the first thing that
 #: Android looks for when another app needs memory, and then it ends the whole program.
 SLEEP_SECONDS = 600
+#: How many tokens a picture may have. Gemma 4 takes up to 1120, for which it needs seven
+#: times as long as for 280, and it can read nearly everything with these as well. Other
+#: models have a number of their own, such as 256 of Gemma 3.
+PICTURE_TOKENS = 280
 #: How long a tool may take. The server of the tools ends them sooner.
 _TOOL_MS = 600_000
 _TEMPLATE = "gemma3.jinja"
@@ -120,6 +124,10 @@ def command(
         options["--threads"] = len(cores)
     if model.leaves_tools_out:
         options["--chat-template-file"] = template()
+    if model.eyes:
+        options["--mmproj"] = model.eyes
+    if model.eyes or "--mmproj" in more:
+        options["--image-max-tokens"] = PICTURE_TOKENS
     if not thinks:
         options["--reasoning"] = "off"  # its page in the browser can still ask for it
     if tools:
@@ -136,7 +144,9 @@ def command(
 def memory_for(model: ModelFile, room: int) -> int:
     """How many bytes the model needs all the time, with room for so many tokens."""
     weights = model.size - model.table_bytes
-    return weights + (model.token_bytes or _TOKEN_BYTES) * room + _MORE_BYTES
+    # While it looks at a picture, it needs about half as much again as the file has.
+    seeing = os.path.getsize(model.eyes) * 3 // 2 if model.eyes else 0
+    return weights + (model.token_bytes or _TOKEN_BYTES) * room + _MORE_BYTES + seeing
 
 
 def is_too_large(model: ModelFile, room: int) -> bool:

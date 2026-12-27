@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 #: Reading some gigabytes from the storage of an old phone takes that long.
 _START_SECONDS = 600.0
 _GET_ONE = """\
-There is no language model yet. This downloads a small one, Gemma 4 E2B with 2.8 GB:
+There is no language model yet. This downloads a small one, Gemma 4 E2B with 3.4 GB:
   llama download -hf ggml-org/gemma-4-E2B-it-GGUF:Q4_0
 Any other file that ends with .gguf will do as well, for example in ~/models"""
 
@@ -42,6 +42,14 @@ def llama(options: argparse.Namespace) -> int:
     model = _choose(options.model, home)
     if model is None:
         return 1
+    if options.pictures:
+        model.eyes = model.find_eyes()
+        if not model.eyes:
+            raise HallwayError(
+                f"there is no file next to {shorten(model.path)} that lets it see pictures. Such "
+                "a file has mmproj in its name. If there is one, this downloads it together with "
+                "the model: llama download -hf"
+            )
     room = options.context or server.room_for(model)
     url = _address(home, options.port)
     arguments = server.command(
@@ -257,6 +265,8 @@ def _explain(about: dict[str, Any], url: str, home: Home, model: ModelFile, *, t
     room = f", with room for {about['context']} tokens" if about.get("context") else ""
     print(f"{styled(model.name, 'bold')} is ready{room}.")
     print("  In a terminal:  hallway chat")
+    if about.get("images"):
+        print('                  hallway chat "What is on @photo.jpg?"')
     print(f"  In a browser:   {url}")
     if tools:
         print(f"                  It asks for this key once: {home.read_model_key()}")

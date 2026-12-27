@@ -153,6 +153,34 @@ class ModelFiles(ServerCase):
         with self.assertRaisesRegex(ToolError, "strange has the unknown type 77"):
             ModelFile(path)
 
+    def test_eyes(self):
+        """Which file lets a model see pictures? There may be some for other models, too."""
+
+        def width(name, value):
+            return [(name, 4, struct.pack("<I", value))]
+
+        path = self.path("Tiny-Q8.gguf")
+        model = ModelFile(write_model(path, width("gemma3.embedding_length", 2560)))
+        self.assertEqual(model.find_eyes(), "")
+        folder = os.path.dirname(path)
+        for name, value, more in (
+            ("mmproj-other.gguf", 1536, 0),
+            ("mmproj-Tiny-f16.gguf", 2560, 900),
+            ("mmproj-tiny-Q8.gguf", 2560, 100),
+            ("tiny-mmproj.txt", 2560, 0),
+        ):
+            facts = width("clip.vision.projection_dim", value)
+            with open(write_model(os.path.join(folder, name), facts), "ab") as file:
+                file.write(b"\0" * more)
+        with open(os.path.join(folder, "mmproj-broken.gguf"), "wb") as file:
+            file.write(b"GGUF")
+        self.assertEqual(model.find_eyes(), os.path.join(folder, "mmproj-tiny-Q8.gguf"))
+        needed = llama.memory_for(model, 0)
+        model.eyes = model.find_eyes()
+        self.assertEqual(llama.memory_for(model, 0) - needed, os.path.getsize(model.eyes) * 3 // 2)
+        # It does not say what fits.
+        self.assertEqual(ModelFile(write_model(path)).find_eyes(), "")
+
     def test_finding_them(self):
         home = self.tempdir()
         hub = f"{home}/.cache/huggingface/hub/models--a--b/snapshots/123"
@@ -211,7 +239,7 @@ class Commands(ServerCase):
             *("--cache-ram", "--slot-save-path", "--threads", "--chat-template-file"),
             "--sleep-idle-seconds",
             *("--mcp-servers-config", "--api-key-file", "--swa-full", "--no-repack"),
-            "--reasoning",
+            *("--reasoning", "--mmproj", "--image-max-tokens"),
         }
         self.memory = {"total": 12_000_000_000}
         patch = mock.patch.object(llama.facts, "memory", side_effect=lambda: self.memory)
@@ -243,7 +271,16 @@ class Commands(ServerCase):
         self.assertTrue(os.path.isfile(options["--chat-template-file"]))
         self.assertEqual(options["--api-key-file"], self.home.model_key)
         with mock.patch.object(llama, "fast_cores", return_value=()):
-            self.assertNotIn("--threads", self.command(more=["--mmproj", "x"]))
+            self.assertNotIn("--threads", self.command())
+
+    def test_pictures(self):
+        self.assertNotIn("--image-max-tokens", self.command())
+        options = self.command(more=["--mmproj", "x"])
+        self.assertEqual((options.get("--mmproj"), options["--image-max-tokens"]), (None, "280"))
+        self.model.eyes = self.model.path
+        options = self.command()
+        self.assertEqual(options["--mmproj"], self.model.path)
+        self.assertEqual(options["--image-max-tokens"], "280")
 
     def test_room(self):
         self.model.context = 2048
@@ -547,7 +584,7 @@ import sys
 sys.path.insert(0, {root!r})
 if "--help" in sys.argv:
     print("--model --port --ctx-size --mcp-servers-config --api-key-file --slot-save-path")
-    print("--reasoning")
+    print("--reasoning --mmproj --image-max-tokens")
     sys.exit()
 print("loading", *sys.argv[1:], flush=True)
 {more}
@@ -555,6 +592,7 @@ import time
 from tests.test_05_chains import FakeModel
 fake = FakeModel(int(sys.argv[sys.argv.index("--port") + 1]))
 fake.pages["/props"] = (200, {{
+    "modalities": {{"vision": "--mmproj" in sys.argv}},
     "model_path": "tiny.gguf",
     "default_generation_settings": {{"n_ctx": 8192}},
     "chat_template_caps": {{"supports_tools": True}},
@@ -651,6 +689,21 @@ class Llama(ChatCase):
         self.assertEqual(stat.S_IMODE(os.stat(Home().model_key).st_mode), 0o600)
         # The next time, it need not be named.
         self.assertIn("two.gguf", self.succeed("llama", "--print"))
+
+    def test_pictures(self):
+        """llama.cpp has downloaded a file for them, whose path nobody wants to type."""
+        facts = [("gemma3.embedding_length", 4, struct.pack("<I", 7))]
+        self.model_file(facts=facts)
+        self.fail_with("no file next to ~/models/tiny.gguf", "llama", "--pictures")
+        facts = [("clip.vision.projection_dim", 4, struct.pack("<I", 7))]
+        eyes = self.model_file("mmproj-tiny.gguf", facts=facts)
+        self.assertIn(f"--mmproj {eyes}", self.succeed("llama", "--pictures", "--print"))
+        self.assertNotIn("--mmproj", self.succeed("llama", "--print"))
+        screen = self.screen("--pictures")
+        screen.wait_for('hallway chat "What is on @photo.jpg?"')
+        screen.wait_for("Ctrl+C ends it.")
+        screen.type("\x03")
+        self.assertEqual(screen.process.wait(10), 0)
 
     def test_closing_the_terminal(self):
         """Else the model would stay in memory, and nobody would know."""

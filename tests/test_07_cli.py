@@ -190,7 +190,7 @@ class Attachments(AgentCase):
     def test_what_cannot_be_used(self):
         for question, words in (
             ("@nothing.txt", "There is no file nothing.txt"),
-            ("@notes/cat.png", "cannot see images"),
+            ("@notes/cat.png", "cannot see notes/cat.png.*hallway llama --pictures"),
             ("@notes/data.bin", "contains no text"),
             ("@nothing://at/all", "cannot be read"),
         ):
