@@ -67,10 +67,10 @@ cannot be read, the message says whether that is the reason, or what else.
 
 ## One file with all settings
 
-What you share is saved in `~/.hallway/config.json`. This file describes a server completely,
-so that it can start by itself. To move everything to another phone, copy the folder
-`~/.hallway`. You need not edit the file, because `hallway share` and `hallway config` do
-that, but you can:
+What you share is saved in `~/.hallway/config.json`. This is the deployment manifest: it
+describes a server completely, so that it can start by itself. To move everything to another
+phone, copy the folder `~/.hallway`. You need not edit the file, because `hallway share`,
+`hallway plug` and `hallway config` do that, but you can:
 
 ```json
 {

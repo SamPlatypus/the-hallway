@@ -115,7 +115,7 @@ was made this way, its limits, all commands and settings, and how to build on it
 | 3. [Tool system](docs/03-tools.md) | Tools, the sandbox, templates, the `hallway` command |
 | 4. [Resource system](docs/04-resources.md) | Files, databases, web services and the phone as data |
 | 5. [Prompt system](docs/05-prompts.md) | Texts that fill themselves in, and work in steps |
-| 6. [Mobile adaptation](docs/06-mobile.md) | Folders, the server in the background, settings, battery and memory |
+| 6. [Mobile adaptation](docs/06-mobile.md) | Folders, the server in the background, one file with all settings, battery and memory |
 | 7. Integration layer | [Chat](docs/07-chat.md) with a model on the phone, [Connectors](docs/07-connectors.md), [Events](docs/07-events.md), and [Your own apps](docs/07-integration.md) |
 
 ```mermaid

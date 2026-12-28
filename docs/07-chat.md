@@ -417,8 +417,8 @@ with Hallway.from_home() as app, app.client() as client:
 ```
 
 Whoever does not want the rest calls `close()`, for example with `contextlib.closing`. Then the
-model stops at once, and so does a tool. From another thread, a `CancelToken` does the same:
-`agent.run(messages, cancel=token)`.
+model stops at once, and so does a tool. From another thread, a `CancelToken` of
+`hallway.server.cancel` does the same: `agent.run(messages, cancel=token)`.
 
 **Who may change something** is for `agent.confirm` to decide. It gets the call and the tool,
 and returns whether that is allowed, or a text that says why not. Without it, everything is:
