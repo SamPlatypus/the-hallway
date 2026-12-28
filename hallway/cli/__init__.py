@@ -11,7 +11,7 @@ from ..errors import HallwayError
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
     from typing import Any
 
 
@@ -27,7 +27,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         # Whatever comes behind -- is for another program.
         has_more = given[:1] in (["llama"], ["plug"]) and "--" in given
         cut = given.index("--") if has_more else len(given)
-        parser = _parser()
+        parser, commands = _parser()
+        _check_command(parser, commands, given)
         options, rest = parser.parse_known_args(_with_values(given[:cut]))
         # The module argparse gives up when words go on after an option.
         if rest and (not options.rest or any(word.startswith("-") for word in rest)):
@@ -49,6 +50,21 @@ def main(arguments: Sequence[str] | None = None) -> int:
     except BrokenPipeError:  # such as: hallway tools | head
         _discard_output()
         return 141
+
+
+def _check_command(
+    parser: argparse.ArgumentParser, commands: Iterable[str], given: list[str]
+) -> None:
+    """Say briefly what is wrong. The module argparse would list all commands in one line."""
+    if not given:
+        parser.print_help()
+        parser.exit(2)
+    if not given[0].startswith("-") and given[0] not in commands:
+        from difflib import get_close_matches
+
+        similar = get_close_matches(given[0], commands, 1)
+        hint = f"Did you mean {similar[0]}?" if similar else "This shows all: hallway --help"
+        parser.exit(2, f"hallway: there is no command {given[0]}. {hint}\n")
 
 
 def _with_values(arguments: list[str]) -> list[str]:
@@ -87,7 +103,8 @@ def _discard_output() -> None:
         pass
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser() -> tuple[argparse.ArgumentParser, Iterable[str]]:
+    """What understands the arguments, and the names of all commands."""
     import argparse
 
     from . import sharing
@@ -348,7 +365,7 @@ def _parser() -> argparse.ArgumentParser:
         switch.add_argument(
             "name", help="a tool, a prompt, a handler, or the address of a resource"
         )
-    return parser
+    return parser, commands.choices
 
 
 def _lazy(target: str) -> Any:

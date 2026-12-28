@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -578,6 +579,42 @@ class Commands(CommandCase):
         self.assertIn("Not shared any more: job", self.succeed("unshare", "job", "phone"))
         self.assertEqual(self.config(), {"folders": [notes]})
         self.fail_with("nothing with the name job is shared. Shared are: notes", "unshare", "job")
+
+    def test_a_name_goes_to_another_folder(self):
+        notes, other = self.notes(), self.notes("other")
+        self.succeed("share", f"job={notes}")
+        output = self.succeed("share", "--write", f"Job={other}")
+        self.assertEqual(
+            output, f"Shared: Job  {other}  (may be changed)\nNot shared any more: {notes}\n"
+        )
+        expected = {"folders": [{"path": other, "name": "Job", "write": True}]}
+        self.assertEqual(self.config(), expected)
+        # The same folder with other options is still the same folder.
+        self.assertEqual(self.succeed("share", f"job={other}"), f"Shared: job  {other}\n")
+        self.succeed("share", "x=http://localhost:1/a")
+        output = self.succeed("share", "x=http://localhost:2/b")
+        self.assertIn("Not shared any more: http://localhost:1/a", output)
+
+    def test_two_with_the_same_name(self):
+        notes, other = self.notes(), self.notes("other/Notes")
+        self.succeed("share", notes)
+        text = f"{notes} has the same name. Choose another one: hallway share NAME={other}"
+        self.fail_with(text, "share", other)
+        self.assertEqual(self.config(), {"folders": [notes]})
+        for name in (notes, other):
+            with contextlib.closing(sqlite3.connect(f"{name}/money.db")) as database:
+                database.execute("CREATE TABLE spent (day, amount)")
+        self.succeed("share", f"{notes}/money.db")
+        self.fail_with(f"{notes}/money.db has the same name", "share", f"{other}/money.db")
+        output = self.succeed("share", f"money={other}/money.db")
+        self.assertIn(f"Not shared any more: {notes}/money.db", output)
+
+    def test_a_folder_that_is_missing_is_created(self):
+        path = os.path.join(os.path.dirname(self.home), "Notizen")
+        output = self.succeed("share", "--write", f"notes={path}")
+        self.assertEqual(output, f"Shared: notes  {path}  (a new folder, may be changed)\n")
+        self.assertTrue(os.path.isdir(path))
+        self.assertNotIn("new", self.succeed("share", "--write", f"notes={path}"))
 
     def test_a_database_is_recognized(self):
         path = os.path.join(self.notes(), "money.db")

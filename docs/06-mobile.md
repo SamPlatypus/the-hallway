@@ -287,7 +287,7 @@ Measured in the Termux userland on a computer; a phone takes longer:
 
 | Command | |
 | --- | --- |
-| `hallway share [NAME=]PATH ...` | Shares folders, databases, `NAME=URL` for a web service, or `phone`. `--write` also allows changes. Without anything, it lists what is shared. |
+| `hallway share [NAME=]PATH ...` | Shares folders, databases, `NAME=URL` for a web service, or `phone`. `--write` also allows changes, and creates a folder that does not exist. A name that was used before now stands for the new thing. Without anything, it lists what is shared. |
 | `hallway unshare NAME ...` | Takes it back. |
 | `hallway config [NAME [VALUE]]` | Shows all settings, explains one, or changes it. `--unset` goes back to the usual value. |
 | `hallway secret [NAME]` | Asks for a password and saves it, or lists the names. |

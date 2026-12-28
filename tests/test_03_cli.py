@@ -97,6 +97,17 @@ class Commands(CommandCase):
         self.assertEqual(self.run_command()[0], 2)
         self.assertEqual(self.run_command("dance")[0], 2)
 
+    def test_commands_that_do_not_exist(self):
+        code, output, errors = self.run_command("strat")
+        self.assertEqual((code, output), (2, ""))
+        self.assertEqual(errors, "hallway: there is no command strat. Did you mean start?\n")
+        code, _, errors = self.run_command("xyzzy", "--home", self.home)
+        self.assertEqual(code, 2)
+        self.assertIn("there is no command xyzzy. This shows all: hallway --help", errors)
+        code, output, errors = self.run_command()
+        self.assertEqual((code, errors), (2, ""))
+        self.assertIn("Local tools for the language model on your phone", output)
+
     def test_check(self):
         self.assertIn("There is nothing in", self.succeed("check"))
         self.write("demo.py", DEMO)

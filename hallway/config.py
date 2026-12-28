@@ -327,7 +327,11 @@ class Config:
         return found
 
     def add(self, kind: str, options: dict[str, Any]) -> None:
-        """Share something else, or the same with other options."""
+        """Share something else, or the same with other options.
+
+        A name that is given here stands for this from now on, and no longer for
+        what had it before.
+        """
         options = {name: value for name, value in options.items() if value not in (None, "", False)}
         if kind == "phone":
             known = self["phone"] if isinstance(self["phone"], list) else []
@@ -336,14 +340,23 @@ class Config:
             name = options.pop("name")
             self.set("apis", {**self.values.get("apis", {}), name: options})
         else:
-            key = f"{kind}s"
-            path = options["path"]
-            others = [
-                entry
-                for entry in self.values.get(key, [])
-                if (entry if isinstance(entry, str) else entry["path"]) != path
-            ]
+            key, path = f"{kind}s", options["path"]
+            replaced = {path, self.namesake(kind, options) if "name" in options else path}
+            others = [e for e in self.values.get(key, []) if _options(e)["path"] not in replaced]
             self.set(key, [*others, options if len(options) > 1 else path])
+
+    def namesake(self, kind: str, options: dict[str, Any]) -> str:
+        """The path of another folder or database that is shared with the same name.
+
+        It is empty if there is none.
+        """
+        if kind not in ("folder", "database"):
+            return ""
+        name = _name(kind, options)
+        for other in map(_options, self.values.get(f"{kind}s", [])):
+            if name and other["path"] != options["path"] and _name(kind, other) == name:
+                return str(other["path"])
+        return ""
 
     def remove(self, name: str) -> bool:
         """Do not share what has this name or path any more."""
@@ -384,9 +397,27 @@ class Config:
         return True
 
 
+def _options(entry: Any) -> dict[str, Any]:
+    """A folder or a database may be a mere path in the file."""
+    return {"path": entry} if isinstance(entry, str) else entry
+
+
+def _name(kind: str, options: dict[str, Any]) -> str:
+    """What clients call a folder or a database, in small letters."""
+    name = options.get("name", "")
+    if not name:
+        try:
+            name = name_of(options["path"])
+        except HallwayError:  # there is no memory card
+            return ""
+        if kind == "database":
+            name = name.partition(".")[0]
+    return str(name).lower()
+
+
 def _names(entry: Any) -> set[str]:
     """What a person may call a folder or a database."""
-    options = {"path": entry} if isinstance(entry, str) else entry
+    options = _options(entry)
     path = options["path"]
     try:
         usual = name_of(path)

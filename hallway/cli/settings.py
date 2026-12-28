@@ -46,17 +46,42 @@ def share(options: argparse.Namespace) -> int:
     added = [(kind, _lasting(kind, details)) for kind, details in sharing.shares(options)]
     if not added:
         return _list(options)
+    before = [_where(details) for _, details in config.shares()]
+    for kind, details in added:
+        other = "" if details.get("name") else config.namesake(kind, details)
+        if other:
+            raise HallwayError(
+                f"{other} has the same name. Choose another one: "
+                f"hallway share NAME={details['path']}"
+            )
+        config.add(kind, details)
+    new = [details["path"] for kind, details in added if kind == "folder" and _is_missing(details)]
     app = sharing.build(options, added)
     assert app.manifest is not None
-    # It works, so it can be saved.
-    for kind, details in added:
-        config.add(kind, details)
-    config.write()
+    config.write()  # it works, so it can be saved
     for kind, details in added:
         shared = app.manifest.find(kind, details)
         assert shared is not None
-        print(f"Shared: {_line(shared)}")
+        print(f"Shared: {_line(shared, is_new=details.get('path') in new)}")
+    left = [_where(details) for _, details in config.shares()]
+    gone = [where for where in before if where not in left]
+    if gone:
+        print(f"Not shared any more: {', '.join(gone)}")
     return tell_server(home)
+
+
+def _where(details: dict[str, Any]) -> str:
+    return str(details.get("path") or details.get("url", ""))
+
+
+def _is_missing(folder: dict[str, Any]) -> bool:
+    """A folder that may be changed is created if there is none."""
+    from ..device.paths import expand_path
+
+    try:
+        return not os.path.exists(expand_path(folder["path"]))
+    except HallwayError:
+        return False  # this is explained later
 
 
 def _is_database(path: str) -> bool:
@@ -90,7 +115,7 @@ def _list(options: argparse.Namespace) -> int:
     return 1 if any(each.problem for each in shared) else 0
 
 
-def _line(shared: Any) -> str:
+def _line(shared: Any, *, is_new: bool = False) -> str:
     options = shared.options
     if shared.problem:
         return styled(shared.problem, "red")
@@ -98,8 +123,12 @@ def _line(shared: Any) -> str:
         more = ", ".join(options["private"])
         where = f"battery, memory, storage{', ' if more else ''}{more}"
     else:
-        where = options.get("path") or options["url"]
-    notes = [_WHAT[shared.kind], "may be changed" if options.get("write") else ""]
+        where = _where(options)
+    notes = [
+        _WHAT[shared.kind],
+        "a new folder" if is_new else "",
+        "may be changed" if options.get("write") else "",
+    ]
     note = ", ".join(filter(None, notes))
     line = f"{styled(shared.name, 'bold')}  {where}"
     return line + (styled(f"  ({note})", "dim") if note else "")
