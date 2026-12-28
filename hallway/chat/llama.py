@@ -18,6 +18,7 @@ import sys
 from ..device import facts, termux
 from ..device.cores import fast_cores
 from ..errors import HallwayError
+from .agent import INTRODUCTION
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -56,6 +57,21 @@ SLEEP_SECONDS = 600
 PICTURE_TOKENS = 280
 #: How long a tool may take. The server of the tools ends them sooner.
 _TOOL_MS = 600_000
+#: How the tools are called on the page. Without that, Gemma 4 often takes a tool of the page
+#: itself, which searches old conversations. Gemma 3 would write the name instead of a call,
+#: so its template says something else at this place.
+_USE_THESE = "Use the tool hallway_search_files or hallway_list_files for them at once."
+#: What the model hears first on the page of llama-server, which otherwise gives it nothing
+#: but the tools. Then small models ask the user for details instead of looking. The words
+#: were chosen by trying. Browsers keep the text, so nothing in here may get out of date, and
+#: it has to suit every model.
+_FOR_THE_PAGE = f"""\
+{{}} The notes, lists and plans of the user are in files.
+The answers to questions such as "When is my flight?", "Do I need new shoes?" or "What is left to \
+do?" are in these files. {_USE_THESE} \
+Never ask for more information, and never say that you have no access.
+Only small talk, jokes, general knowledge such as history or cooking, translations and texts such \
+as a poem need no tool. Answer them directly."""
 _TEMPLATE = "gemma3.jinja"
 
 
@@ -94,10 +110,15 @@ def command(
     context: int = 0,
     tools: bool = True,
     thinks: bool = False,
+    system: str = INTRODUCTION,
     known: Collection[str],
     more: Sequence[str] = (),
 ) -> list[str]:
-    """How to start llama-server. ``more`` are options of the user, which win."""
+    """How to start llama-server.
+
+    ``system`` says who the model is on the page of llama-server. ``more`` are
+    options of the user, which win.
+    """
     room = context or room_for(model)
     options: dict[str, Any] = {
         "--model": model.path,
@@ -134,6 +155,9 @@ def command(
         options["--mcp-servers-config"] = _servers(home)
         # Every app on the phone can reach the port, and so the tools.
         options["--api-key-file"] = home.model_key
+        # It would stand above every conversation, and a phone has little room.
+        page = {"systemMessage": _FOR_THE_PAGE.format(system), "showSystemMessage": False}
+        options["--ui-config"] = json.dumps(page, ensure_ascii=False)
     found = [program]
     for name, value in options.items():
         if name in known and name not in more:

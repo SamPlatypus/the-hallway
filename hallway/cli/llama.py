@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 from ..chat import llama as server
+from ..chat.agent import INTRODUCTION
 from ..chat.gguf import ModelFile, find_models, size_of
 from ..config import Config
 from ..device import facts
@@ -55,6 +56,8 @@ def llama(options: argparse.Namespace) -> int:
             )
     room = options.context or server.room_for(model)
     url = _address(home, options.port)
+    config = Config.read(home.config)
+    who = config["chat.system"] or INTRODUCTION
     arguments = server.command(
         program,
         model,
@@ -62,7 +65,8 @@ def llama(options: argparse.Namespace) -> int:
         port=urlsplit(url).port or 80,
         context=room,
         tools=not options.no_tools,
-        thinks=bool(Config.read(home.config)["model_thinks"]),
+        thinks=bool(config["model_thinks"]),
+        system="\n".join(filter(None, [who, config["instructions"]])),
         known=server.known_options(program),
         more=options.more,
     )

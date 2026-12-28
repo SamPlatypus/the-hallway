@@ -171,6 +171,16 @@ llama.cpp has a page of its own at `http://127.0.0.1:8080`, and the tools are th
 * The page asks before every tool, also before those that only read.
 * It knows tools, but no prompts and no resources. And it cannot show the question of a tool.
   That becomes a notification instead.
+* `hallway llama` gives it a system message that says where the notes of the user are. Without
+  that, a small model asks you for details instead of looking. The browser takes this text at
+  its first visit and keeps it. After that, you can change it in the settings of the page.
+* The page has some tools of its own, for example one that searches old conversations. Small
+  models confuse them with those for your files. The system message and the template for Gemma 3
+  put ours first. Of 16 questions about notes, Gemma 4 E2B and Gemma 3 4B then began 13 with the
+  right tool. Without all this, it was 2 and 3.
+
+So for a small model, `hallway chat` is still the better choice: it shows the model nothing but
+your own tools and the names of your files, and it reads without asking.
 
 ## In other chat apps
 
@@ -285,6 +295,7 @@ llama-server is made for computers. `hallway llama --print` shows what is differ
 | `--no-repack` | Only if there is little memory. |
 | `--mmproj`, `--image-max-tokens` | Only with `--pictures`. |
 | `--mcp-servers-config`, `--api-key-file` | The tools for the page in the browser, and its key. `--no-tools` does without both. |
+| `--ui-config` | The system message of the page. It contains `chat.system` and `instructions`. |
 
 Whatever comes after `--` is passed on and wins. Options that the installed version does not
 have are left out. What ends this command, such as Ctrl+C or closing the terminal, also ends
@@ -293,9 +304,9 @@ llama-server, which would otherwise keep its memory. `HOME/llama/server.log` has
 ## Decisions worth knowing
 
 **The loop is here, and not in llama.cpp.** Its page in the browser has one, too. But that runs
-only while the page is open, asks before every tool, and gives the model nothing else than
-tools. With a loop of its own, Hallway can name the files that exist, limit what a tool returns,
-and say what small models need to hear.
+only while the page is open, asks before every tool, and gives the model nothing but tools and a
+text that never changes. With a loop of its own, Hallway can name the files that exist, limit
+what a tool returns, and say what small models need to hear.
 
 **A grammar instead of repairs.** Gemma 3 was not trained for tools. While it writes a call,
 llama.cpp only allows names and arguments that exist, with values of the right type. So there

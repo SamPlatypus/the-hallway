@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -253,6 +254,7 @@ class Commands(ServerCase):
             *("--cache-ram", "--slot-save-path", "--threads", "--chat-template-file"),
             "--sleep-idle-seconds",
             *("--mcp-servers-config", "--api-key-file", "--swa-full", "--no-repack"),
+            "--ui-config",
             *("--reasoning", "--mmproj", "--image-max-tokens"),
         }
         self.memory = {"total": 12_000_000_000}
@@ -342,6 +344,30 @@ class Commands(ServerCase):
         options = self.command(tools=False)
         self.assertNotIn("--mcp-servers-config", options)
         self.assertNotIn("--api-key-file", options)
+
+    def test_what_the_page_tells_the_model(self):
+        settings = json.loads(self.command()["--ui-config"])
+        self.assertIs(settings["showSystemMessage"], False)
+        text = settings["systemMessage"]
+        self.assertIn("assistant on the user's phone. The notes, lists and plans", text)
+        # Its tools are called like this there: the name of the server and that of the tool.
+        with open(self.command()["--mcp-servers-config"], encoding="utf-8") as file:
+            [server] = json.load(file)["mcpServers"]
+        app = Hallway(builtin=False)
+        app.share.folder(self.tempdir(), "notes")
+        with app, app.client() as client:
+            names = {f"{server}_{tool['name']}" for tool in client.list_tools()}
+        found = re.findall(r"\w+_\w+", text)
+        self.assertEqual(len(found), 2)
+        self.assertLessEqual(set(found), names)
+        # The template for Gemma 3 takes these names out.
+        with open(llama.template(), encoding="utf-8") as file:
+            self.assertIn(f"replace('{llama._USE_THESE}'", file.read())
+        self.assertIn(llama._USE_THESE, text)
+        settings = json.loads(self.command(system="You are a {pirate}.")["--ui-config"])
+        self.assertIn("You are a {pirate}. The notes", settings["systemMessage"])
+        self.assertNotIn("--ui-config", self.command(tools=False))
+        self.assertNotIn("--ui-config", self.command(more=["--ui-config", "{}"]))
 
     def test_other_versions_and_models(self):
         self.model.template = "{{ tools }}"
@@ -598,7 +624,7 @@ import sys
 sys.path.insert(0, {root!r})
 if "--help" in sys.argv:
     print("--model --port --ctx-size --mcp-servers-config --api-key-file --slot-save-path")
-    print("--reasoning --mmproj --image-max-tokens")
+    print("--reasoning --mmproj --image-max-tokens --ui-config")
     sys.exit()
 print("loading", *sys.argv[1:], flush=True)
 {more}
@@ -690,6 +716,13 @@ class Llama(ChatCase):
         self.assertIn("--reasoning off", text)
         self.succeed("config", "model_thinks", "on")
         self.assertNotIn("--reasoning", self.succeed("llama", "--print"))
+        self.assertIn("You are a helpful assistant", self.succeed("llama", "--print"))
+        self.succeed("config", "instructions", "Lists are in lists.")
+        text = self.succeed("llama", "--print")
+        self.assertIn("phone.\\nLists are in lists. The notes", text)
+        self.succeed("config", "chat.system", "Be brief.")
+        text = self.succeed("llama", "--print")
+        self.assertIn('"Be brief.\\nLists are in lists. The notes', text)
         self.succeed("config", "model", "http://localhost:8123")
         self.assertIn("--port 8123", self.succeed("llama", "--print"))
         self.succeed("config", "model", "http://192.168.1.5:9000")

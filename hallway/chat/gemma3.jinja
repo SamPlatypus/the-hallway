@@ -89,16 +89,27 @@
         {{ text }}
     {%- endif -%}
 {%- endmacro -%}
+{#- The page of llama-server brings tools of its own, and names them first. Gemma 3 then takes
+    one of those for nearly everything, so ours come before them. -#}
 {%- macro introduce_tools() -%}
     {{ 'You can use these tools:\n```python\n' }}
-    {%- for tool in tools -%}
-        {{ describe(tool.function) }}
+    {%- for ours in [true, false] -%}
+        {%- for tool in tools -%}
+            {%- if ('hallway_' in tool.function.name) == ours -%}
+                {{ describe(tool.function) }}
+            {%- endif -%}
+        {%- endfor -%}
     {%- endfor -%}
     {{ '```\nTo use a tool, write nothing but the call, like this:\n```tool_call\n{"name": "calculate", "arguments": {"expression": "2 + 3"}}\n```\nYou then get its result, and can answer or use another tool.' }}
 {%- endmacro -%}
 {%- set rules = 'Rules:\n- Small talk, general knowledge such as history or cooking, translations, ideas and texts such as an email: answer directly, without a tool.\n- Questions about the user, such as appointments, plans, lists, notes and data, about the phone, the current time or a calculation: use the tool that fits. You have access to all of this, so never guess.\n- If you do not know in which file something is, look for it with a tool. Do not ask the user for a path.\n- After the result has arrived, answer the question with it in one or two sentences.' -%}
+{#- The first of these comes from hallway/chat/llama.py. If Gemma 3 reads the name of a tool
+    there, it writes that name instead of a call. -#}
+{%- macro opening_of(message) -%}
+    {{ text_of(message) | replace('Use the tool hallway_search_files or hallway_list_files for them at once.', 'Look into them with a tool at once.') }}
+{%- endmacro -%}
 {%- if messages and messages[0].role in ['system', 'developer'] -%}
-    {%- set opening = text_of(messages[0]) -%}
+    {%- set opening = opening_of(messages[0]) -%}
     {%- set others = messages[1:] -%}
 {%- else -%}
     {%- set opening = '' -%}

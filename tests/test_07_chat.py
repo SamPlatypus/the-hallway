@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -1220,6 +1221,25 @@ class Template(unittest.TestCase):
         pieces = [{"type": "text", "text": "Who?"}, {"type": "image"}]
         text = render([{"role": "user", "content": pieces}], [NOW])
         self.assertIn(f"<start_of_image>{one}Who?<end_of_turn>", text)
+
+    def test_the_page_names_no_tools(self):
+        """Gemma 3 would write such a name instead of a call."""
+        from hallway.chat import llama
+
+        text = llama._FOR_THE_PAGE.format("Be nice.")
+        question = {"role": "user", "content": "When is my flight?"}
+        found = self.template()([{"role": "system", "content": text}, question], [NOW])
+        self.assertIn("Be nice. The notes, lists and plans of the user are in files.", found)
+        self.assertIn("are in these files. Look into them with a tool at once. Never", found)
+        self.assertNotIn("hallway_", found)
+
+    def test_our_tools_come_before_those_of_the_page(self):
+        """Gemma 3 would take one of the page for nearly everything."""
+        names = ["get_info", "hallway_read_file", "search_chats", "hallway_now"]
+        tools = [{**NOW, "name": name} for name in names]
+        found = self.template()([{"role": "user", "content": "Hi"}], tools)
+        order = re.findall(r"^def (\w+)", found, re.MULTILINE)
+        self.assertEqual(order, ["hallway_read_file", "hallway_now", "get_info", "search_chats"])
 
     def test_the_whole_text_is_the_same(self):
         from hallway.chat import agent
