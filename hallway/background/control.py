@@ -11,6 +11,7 @@ import time
 
 from ..config import own_environment
 from ..connectors import VIA_VARIABLE
+from ..device import termux
 from ..errors import HallwayError
 from ..home import Home
 from . import READY_VARIABLE, REFRESH, RESTART, STATUS, command
@@ -45,7 +46,7 @@ def start(home: str | None = None, *, level: str | None = None) -> bool:
     reader, writer = os.pipe()
     output = open_log(place.log)
     before = os.fstat(output).st_size
-    environment = {**own_environment(), READY_VARIABLE: str(writer)}
+    environment = {**termux.like_a_session(own_environment()), READY_VARIABLE: str(writer)}
     # It outlives the server that may have started this process, and serves others.
     environment.pop(VIA_VARIABLE, None)
     try:

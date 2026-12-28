@@ -20,6 +20,7 @@ from hallway.cli import llama as llama_command
 from hallway.device.model import LocalModel
 from hallway.errors import HallwayError, ToolError
 from hallway.home import Home
+from hallway.server.signals import Bell
 
 from .support import ROOT, ServerCase, free_port, python_command
 from .test_07_chat import AgentCase
@@ -729,34 +730,118 @@ class Llama(ChatCase):
     def test_closing_the_terminal(self):
         """Else the model would stay in memory, and nobody would know."""
         self.model_file()
-        for number in (signal.SIGHUP, signal.SIGTERM):
-            with self.subTest(number.name):
-                screen = self.screen()
-                screen.wait_for("Ctrl+C ends it.")
+        for number, arguments, last in (
+            (signal.SIGHUP, [], "Ctrl+C ends it."),
+            (signal.SIGTERM, [], "Ctrl+C ends it."),
+            (signal.SIGHUP, ["--chat"], "> "),
+        ):
+            with self.subTest(number.name, arguments=arguments):
+                screen = self.screen(*arguments)
+                screen.wait_for(last)
                 screen.process.send_signal(number)
                 self.assertEqual(screen.process.wait(10), 128 + number)
                 self.assertEnded()
+
+    def test_ctrl_c_twice(self):
+        """llama-server needs a moment to end, and the second one may not leave it behind."""
+        slow = "lambda *_: (time.sleep(0.5), os._exit(0))"
+        self.install(f"import os, signal, time\nsignal.signal(signal.SIGTERM, {slow})")
+        self.model_file()
+        screen = self.screen()
+        screen.wait_for("Ctrl+C ends it.")
+        for _ in range(2):
+            screen.type("\x03")
+            time.sleep(0.1)
+        self.assertEqual(screen.process.wait(10), 0)
+        self.assertEnded()
+
+    def test_a_signal_at_a_bad_moment(self):
+        """In the middle of the start, or while Python has a lock and asks about the process."""
+        self.model_file()
+        code = """
+import os, signal, subprocess, sys, threading
+from hallway.cli import main
+
+class Lock:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.is_first = True
+
+    def acquire(self, *arguments):
+        taken = self.lock.acquire(*arguments)
+        if self.is_first:
+            self.is_first = False
+            os.kill(os.getpid(), signal.SIGTERM)
+        return taken
+
+    def release(self, *_):
+        self.lock.release()
+
+    __enter__, __exit__ = acquire, release
+
+class Popen(subprocess.Popen):
+    def __init__(self, command, **options):
+        super().__init__(command, **options)
+        if "--port" in command:
+            print(self.pid, flush=True)
+            if sys.argv[1] == "start":
+                os.kill(os.getpid(), signal.SIGTERM)
+            else:
+                self._waitpid_lock = Lock()
+
+subprocess.Popen = Popen
+sys.exit(main(["llama", "--port", sys.argv[2]]))
+"""
+        for moment in ("start", "poll"):
+            with self.subTest(moment):
+                command = [*python_command(code), moment, str(self.port)]
+                process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+                with process, contextlib.ExitStack() as after:
+                    after.callback(process.kill)
+                    number = int(process.stdout.readline())
+                    after.callback(self.end, number)
+                    self.assertEqual(process.wait(10), 128 + signal.SIGTERM)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(number, 0)
+
+    @staticmethod
+    def end(number):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(number, signal.SIGKILL)
 
     def test_a_signal_that_the_main_thread_does_not_see(self):
         """It may also come just before the main thread falls asleep."""
         code = """
 import signal, subprocess, sys, threading, time
 from hallway.cli import llama
+from hallway.server.signals import Bell
 
 def interrupt():
     time.sleep(0.2)
     signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
 
-llama._end_like_ctrl_c("SIGTERM")
-process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+def wait(bell):
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        llama._wait_for_end(process, bell)
+    finally:
+        process.kill()
+
+def chat(bell):
+    with llama._interrupted_at_once(bell):
+        sys.stdin.readline()
+
 threading.Thread(target=interrupt, daemon=True).start()
-try:
-    llama._wait_for_end(process)
-finally:
-    process.kill()
+with Bell("SIGTERM", "SIGCHLD") as bell:
+    globals()[sys.argv[1]](bell)
 """
-        done = subprocess.run(python_command(code), capture_output=True, timeout=10)
-        self.assertEqual((done.returncode, done.stderr), (128 + signal.SIGTERM, b""))
+        for what in ("wait", "chat"):
+            with self.subTest(what):
+                command = [*python_command(code), what]
+                pipe = subprocess.PIPE
+                with subprocess.Popen(command, stdin=pipe, stderr=pipe) as process:
+                    self.assertEqual(process.wait(10), 128 + signal.SIGTERM)
+                    self.assertEqual(process.stderr.read(), b"")
 
     def test_it_ends_by_itself(self):
         before = signal.getsignal(signal.SIGCHLD)
@@ -766,7 +851,8 @@ finally:
                 process = subprocess.Popen([sys.executable, "-c", code])
                 if not seconds:
                     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
-                self.assertEqual(llama_command._wait_for_end(process), 3)
+                with Bell("SIGCHLD") as bell:
+                    self.assertEqual(llama_command._wait_for_end(process, bell), 3)
                 self.assertIs(signal.getsignal(signal.SIGCHLD), before)
 
     def test_with_the_chat(self):

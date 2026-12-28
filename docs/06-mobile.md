@@ -248,6 +248,12 @@ one, a server is just as fast whenever the phone is in use. Turn on `background.
 clients on other devices or long calls need it. Termux has only one lock for everything, so
 when the server ends, it also gives back one that you have taken yourself.
 
+**A server that Android has started can do as much as one that you have started.** Many programs
+begin with a line such as `#!/usr/bin/env node`, and Android has no such file. In a session,
+Termux loads a library into every program that finds the right one. What *Termux:Boot* or the
+scheduler starts does not have it, and other MCP servers that you have plugged in would be
+missing after the phone was started. So the server loads it by itself, if the phone allows it.
+
 **A server of its own is still possible.** With `hallway serve` in place of `hallway connect`,
 llama.cpp starts a server only for itself, with the same settings. If there is only this one
 client, that needs less memory altogether.

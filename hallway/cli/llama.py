@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 from ..chat import llama as server
@@ -25,6 +26,7 @@ from .terminal import styled
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Iterator
     from typing import Any
 
 #: Reading some gigabytes from the storage of an old phone takes that long.
@@ -75,20 +77,25 @@ def llama(options: argparse.Namespace) -> int:
             "pkill llama-server. Or use another port: --port"
         )
     log = os.path.join(home.llama, "server.log")
-    _end_like_ctrl_c("SIGTERM", "SIGHUP")
-    process = _start(arguments, log)
-    try:
-        about = _wait(process, client, model, log)
-        with open(_last(home), "w", encoding="utf-8") as file:
-            file.write(model.path + "\n")
-        if options.chat:
-            return _chat(options, url)
-        _explain(about, url, home, model, tools="--mcp-servers-config" in arguments)
-        raise HallwayError(_why_ended(_wait_for_end(process), log))
-    except KeyboardInterrupt:
-        return 0
-    finally:
-        _end(process)
+    # Whatever ends this program has to end llama-server as well, or it would keep some
+    # gigabytes of memory, and nobody would know. SIGHUP comes when somebody closes the
+    # terminal. An exception in the middle of the start, or while Python asks about the
+    # other process, would get in the way. So signals are noted, and obeyed in between.
+    with Bell("SIGINT", "SIGTERM", "SIGHUP", "SIGCHLD") as bell:
+        process = _start(arguments, log)
+        try:
+            about = _wait(process, client, model, log, bell)
+            with open(_last(home), "w", encoding="utf-8") as file:
+                file.write(model.path + "\n")
+            if options.chat:
+                with _interrupted_at_once(bell):
+                    return _chat(options, url)
+            _explain(about, url, home, model, tools="--mcp-servers-config" in arguments)
+            raise HallwayError(_why_ended(_wait_for_end(process, bell), log))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            _end(process)
 
 
 # -- which model ----------------------------------------------------------
@@ -169,20 +176,50 @@ def _address(home: Home, port: int | None) -> str:
     return f"http://127.0.0.1:{port or (is_here and usual.port) or 8080}"
 
 
-def _end_like_ctrl_c(*names: str) -> None:
-    """Let these signals end this program properly, and llama-server with it.
-
-    SIGHUP comes when somebody closes the terminal. The other program would stay
-    behind, and keep some gigabytes of memory.
-    """
-
-    def end(number: int, _frame: object) -> None:
+def _obey(number: int) -> None:
+    """End this program, if that is what a signal is for."""
+    if number == signal.SIGINT:
+        raise KeyboardInterrupt
+    if number in (signal.SIGTERM, signal.SIGHUP):
         raise SystemExit(128 + number)
 
-    if threading.current_thread() is threading.main_thread():
-        for name in names:
-            if hasattr(signal, name):
-                signal.signal(getattr(signal, name), end)
+
+@contextmanager
+def _interrupted_at_once(bell: Bell) -> Iterator[None]:
+    """Obey signals whatever the program is doing. A chat needs that for Ctrl+C."""
+    while number := bell.wait(0):
+        _obey(number)  # it came a moment ago
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    finals = (signal.SIGTERM, signal.SIGHUP)
+    is_over = threading.Event()
+    main = threading.get_ident()
+
+    def obey(number: int, _frame: object) -> None:
+        if number in finals:
+            is_over.set()
+        _obey(number)
+
+    def insist() -> None:
+        # input() does not notice a signal that comes just before it begins to wait.
+        # Ctrl+C can be pressed again, but these come only once.
+        while not is_over.is_set():
+            number = bell.wait()
+            while number in finals and not is_over.wait(0.1):
+                signal.pthread_kill(main, number)
+
+    before = {each: signal.signal(each, obey) for each in (signal.SIGINT, *finals)}
+    helper = threading.Thread(target=insist, name="signals", daemon=True)
+    helper.start()
+    try:
+        yield
+    finally:
+        is_over.set()
+        for each, handler in before.items():
+            signal.signal(each, handler)
+        bell.ring()
+        helper.join()
 
 
 def _is_there(client: LocalModel) -> bool:
@@ -210,7 +247,7 @@ def _start(arguments: list[str], log: str) -> subprocess.Popen[bytes]:
 
 
 def _wait(
-    process: subprocess.Popen[bytes], client: LocalModel, model: ModelFile, log: str
+    process: subprocess.Popen[bytes], client: LocalModel, model: ModelFile, log: str, bell: Bell
 ) -> dict[str, Any]:
     """Until the model can answer. Returns what it says about itself."""
     started = time.monotonic()
@@ -227,24 +264,19 @@ def _wait(
             try:
                 return client.about(2.0)
             except ToolError:
-                time.sleep(0.3)
+                _obey(bell.wait(0.3))
     finally:
         if watched:
             print("\r\x1b[K", end="", file=sys.stderr, flush=True)
     raise HallwayError(f"llama-server does not get ready. What it says is in {shorten(log)}")
 
 
-def _wait_for_end(process: subprocess.Popen[bytes]) -> int:
-    """Sleep until llama-server has ended, or until a signal ends this program.
-
-    ``process.wait()`` could miss the signal, and a terminal tells only once that
-    somebody has closed it.
-    """
+def _wait_for_end(process: subprocess.Popen[bytes], bell: Bell) -> int:
+    """Sleep until llama-server has ended, or until a signal ends this program."""
     if threading.current_thread() is not threading.main_thread():
         return process.wait()
-    with Bell("SIGCHLD") as bell:
-        while (code := process.poll()) is None:
-            bell.wait()
+    while (code := process.poll()) is None:
+        _obey(bell.wait())
     return code
 
 

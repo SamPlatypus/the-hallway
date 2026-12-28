@@ -18,7 +18,7 @@ from hallway.config import Config
 from hallway.errors import HallwayError
 from hallway.home import Home
 
-from .support import ROOT, wait_until
+from .support import ROOT, SHELL, wait_until
 from .test_03_cli import CommandCase
 from .test_06_doctor import DoctorCase
 
@@ -110,7 +110,7 @@ class Plugging(PlugCase):
 
     def test_a_program(self):
         with open("backup.sh", "w") as file:
-            file.write('#!/bin/sh\necho "saved $1"\n')
+            file.write(f'#!{SHELL}\necho "saved $1"\n')
         os.chmod("backup.sh", 0o755)
         output = self.succeed("plug", "backup", "run=./backup.sh {what}", "arguments.what=What")
         self.assertIn("  backup  Runs", output)
@@ -209,7 +209,7 @@ class Plugging(PlugCase):
             (["x", "clock", "att=7:00"], "there is no setting att. Did you mean at?"),
             (["lamp", "address=here", "level=high"], "level"),
             (["lamp"], "lamp: address is missing: Where it is"),
-            (["x", "https://example.com/mcp"], "is in the internet"),
+            (["x", "https://8.8.8.8/mcp"], "is in the internet"),
             (["x", "lmap", "address=x"], "there is no kind of connector called lmap"),
             (["x", "run=ls {a}", "cwd=$NO_SUCH_VARIABLE"], "NO_SUCH_VARIABLE"),
         ):

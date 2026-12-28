@@ -251,7 +251,8 @@ It sends `morning.due`, with the time that was `planned` and how `late` it is in
 sleeping phone does not wake up for it.** It is late then, or left out if it would be too late.
 For more accuracy, the server has to keep the phone awake, which uses up the battery: [`hallway
 config background.wake_lock on`](06-mobile.md). The alarm clock of the phone itself rings in
-time: `phone_remind`.
+time: `phone_remind`. What was planned for the hour that is missing when the clock is put forward
+happens an hour later.
 
 This plugin tells you what has arrived, with a tool of the phone:
 

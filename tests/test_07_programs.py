@@ -16,7 +16,7 @@ from hallway.connectors import program, web
 from hallway.connectors.forms import MISSING, Arguments, Form, as_text, compiled, filled, forms_in
 from hallway.connectors.openapi import MAX_REQUESTS, requests_in
 
-from .support import pretend_programs
+from .support import SHELL, pretend_programs
 from .test_07_connectors import ConnectorCase
 
 
@@ -212,7 +212,7 @@ class Programs(ConnectorCase):
         )
         path = os.path.join(self.tempdir(), "tool.sh")
         with open(path, "w") as file:
-            file.write("#!/bin/sh\n")
+            file.write(f"#!{SHELL}\n")
         app.connectors.plug("locked", {"run": path})
         self.assertIn(f"Allow it with: chmod +x {path}", self.complaint(client, "locked"))
 

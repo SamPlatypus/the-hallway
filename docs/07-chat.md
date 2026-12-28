@@ -287,8 +287,8 @@ llama-server is made for computers. `hallway llama --print` shows what is differ
 | `--mcp-servers-config`, `--api-key-file` | The tools for the page in the browser, and its key. `--no-tools` does without both. |
 
 Whatever comes after `--` is passed on and wins. Options that the installed version does not
-have are left out. Closing the terminal also ends llama-server, and `HOME/llama/server.log` has
-what it said.
+have are left out. What ends this command, such as Ctrl+C or closing the terminal, also ends
+llama-server, which would otherwise keep its memory. `HOME/llama/server.log` has what it said.
 
 ## Decisions worth knowing
 
@@ -415,6 +415,10 @@ with Hallway.from_home() as app, app.client() as client:
         elif step.kind == "result":
             print("  failed" if step.failed else "  done")
 ```
+
+Whoever does not want the rest calls `close()`, for example with `contextlib.closing`. Then the
+model stops at once, and so does a tool. From another thread, a `CancelToken` does the same:
+`agent.run(messages, cancel=token)`.
 
 **Who may change something** is for `agent.confirm` to decide. It gets the call and the tool,
 and returns whether that is allowed, or a text that says why not. Without it, everything is:

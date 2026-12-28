@@ -15,6 +15,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 
 from ..device.clock import sleep_until
@@ -79,19 +80,22 @@ class Clock(Connector):
 
     def next(self, after: float) -> float:
         """The first time after this one, both in seconds since 1970."""
-        year, month, day = time.localtime(after)[:3]
+        # When the clock is put forward, it never shows some times. What was planned for
+        # them happens an hour later. Android's own function, time.mktime, would refuse.
+        now = datetime.fromtimestamp(after)
+        today = datetime(now.year, now.month, now.day)
         for later in range(9):  # a week, and today may be over already
-            begin = time.mktime((year, month, day + later, 0, 0, 0, 0, 0, -1))
-            if time.localtime(begin + _DAY / 2).tm_wday not in self._days:
+            midnight = today + timedelta(days=later)
+            if midnight.weekday() not in self._days:
                 continue
             if self._every:
-                end = time.mktime((year, month, day + later + 1, 0, 0, 0, 0, 0, -1))
+                begin = midnight.timestamp()
                 number = max(int((after - begin) // self._every) + 1, 0)
                 found = begin + number * self._every
-                if found < end:
+                if found < (midnight + timedelta(days=1)).timestamp():
                     return found
             for hour, minute in self._times:
-                found = time.mktime((year, month, day + later, hour, minute, 0, 0, 0, -1))
+                found = midnight.replace(hour=hour, minute=minute).timestamp()
                 if found > after:
                     return found
         raise AssertionError("every week has all days")

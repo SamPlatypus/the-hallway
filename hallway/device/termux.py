@@ -8,11 +8,13 @@ program has not answered, it is left alone for a while.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
 from ..errors import ToolError
 from . import programs
+from .paths import is_termux
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
 
 #: How long to wait before trying again what has not answered.
 PAUSE_SECONDS = 300.0
+#: What sessions of Termux load into every program, now and in older versions.
+_LIBRARIES = ("libtermux-exec-ld-preload.so", "libtermux-exec.so")
 
 _lock = threading.Lock()
 _silent: dict[str, float] = {}
@@ -31,6 +35,28 @@ _silent: dict[str, float] = {}
 def program(name: str) -> str | None:
     """The full path of a program that belongs to Termux, or None."""
     return programs.find(name)
+
+
+def like_a_session(environment: dict[str, str]) -> dict[str, str]:
+    """The variables for a program that can start whatever a session of Termux can.
+
+    Many programs begin with a line such as ``#!/usr/bin/env node``, and Android has
+    no such file. So sessions of Termux load a library that finds the right one. What
+    Termux:Boot, Tasker or Android's scheduler start does not have it.
+    """
+    if "LD_PRELOAD" in environment or not is_termux():
+        return environment
+    folder = os.path.join(environment.get("PREFIX", ""), "lib")
+    for path in (os.path.join(folder, name) for name in _LIBRARIES):
+        if os.path.exists(path):
+            wanted = {**environment, "LD_PRELOAD": path}
+            try:
+                # There are phones on which nothing can be started with it.
+                if programs.run(["env", "true"], env=wanted, seconds=5).code == 0:
+                    return wanted
+            except (OSError, programs.TooSlow):
+                pass
+    return environment
 
 
 def is_available() -> bool:

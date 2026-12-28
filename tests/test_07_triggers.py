@@ -233,11 +233,26 @@ class Times(unittest.TestCase):
         self.assertEqual(
             self.times("2026-10-24 08:00", 2, at="07:00"), ["Sun 25 07:00", "Mon 26 07:00"]
         )
-        self.assertEqual(self.times("2026-03-28 08:00", 2, at="2:30")[1], "Mon 30 02:30")
+        # What the clock skips happens an hour later.
+        self.assertEqual(
+            self.times("2026-03-28 08:00", 2, at="2:30"), ["Sun 29 03:30", "Mon 30 02:30"]
+        )
         self.assertEqual(
             self.times("2026-10-25 01:40", 5, every="30m"),
             ["Sun 25 02:00", "Sun 25 02:30", "Sun 25 02:00", "Sun 25 02:30", "Sun 25 03:00"],
         )
+
+    def test_a_day_that_begins_at_one(self):
+        """In some countries, such as Egypt, the clock is put forward at midnight."""
+        os.environ["TZ"] = "EET-2EEST,M4.5.5/0,M10.5.4/24"
+        time.tzset()
+        for settings, expected in (
+            ({"at": "0:00"}, ["Fri 24 01:00", "Sat 25 00:00", "Sun 26 00:00"]),
+            ({"every": "45m"}, ["Thu 23 23:15", "Fri 24 01:00", "Fri 24 01:45"]),
+            ({"at": "8:00", "days": "fri"}, ["Fri 24 08:00", "Fri 01 08:00", "Fri 08 08:00"]),
+        ):
+            with self.subTest(settings):
+                self.assertEqual(self.times("2026-04-23 22:30", 3, **settings), expected)
 
     def test_mistakes(self):
         for settings, problem in (

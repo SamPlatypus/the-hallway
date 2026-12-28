@@ -23,7 +23,7 @@ from hallway.errors import RequestCancelled
 from hallway.kit.when import day_of, length_of, moment_of, time_of_day
 from hallway.server.cancel import CancelToken
 
-from .support import pretend_programs, wait_until
+from .support import SHELL, pretend_programs, wait_until
 from .test_07_connectors import ConnectorCase
 from .test_07_servers import ServersCase
 
@@ -415,7 +415,7 @@ class PhoneCase(OwnerCase):
         for name, script in PROGRAMS.items():
             path = os.path.join(self.phone, name.replace("_", "-"))
             with open(path, "w") as file:
-                file.write(f"#!/bin/sh\n{script}\n")
+                file.write(f"#!{SHELL}\n{script}\n")
             os.chmod(path, 0o755)
 
     def set(self, name, content):
@@ -718,7 +718,7 @@ class Phone(PhoneCase):
         names = "android.permission.SEND_SMS, android.permission.READ_PHONE_STATE"
         message = f"Please grant the following permissions to use this command: {names}"
         with open(os.path.join(self.phone, "termux-sms-send"), "w") as file:
-            file.write(f"#!/bin/sh\ncat > /dev/null\necho '{json.dumps({'error': message})}'\n")
+            file.write(f"#!{SHELL}\ncat > /dev/null\necho '{json.dumps({'error': message})}'\n")
         self.answers("Yes")
         self.assertIn(
             "needs a permission first (SEND_SMS, READ_PHONE_STATE)",

@@ -30,7 +30,9 @@ class Bell:
     threads are doing.
 
     The signals with these ``names`` do nothing else than to end :meth:`wait`. All
-    others do so as well if they have a handler, which runs right after that.
+    others do so as well if they have a handler, which runs right after that. So
+    none of these signals can interrupt the program at a moment when that would do
+    harm. If nobody is waiting, the next :meth:`wait` returns at once.
     """
 
     def __init__(self, *names: str) -> None:
@@ -56,9 +58,13 @@ class Bell:
         self._reader.close()
         self._writer.close()
 
-    def wait(self) -> int:
-        """Sleep. Returns the number of the signal, or 0 if somebody has rung."""
-        return self._reader.recv(1)[0]
+    def wait(self, seconds: float | None = None) -> int:
+        """Sleep. Returns the number of the signal, or 0 if somebody has rung or time is up."""
+        self._reader.settimeout(seconds)
+        try:
+            return self._reader.recv(1)[0]
+        except (TimeoutError, BlockingIOError):
+            return 0
 
     def ring(self) -> None:
         """End :meth:`wait` without a signal. Any thread may do that."""

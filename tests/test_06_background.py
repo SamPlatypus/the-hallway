@@ -22,10 +22,19 @@ from hallway.background.bridge import Bridge, connector
 from hallway.background.lock import Lock, holder
 from hallway.client import Client
 from hallway.config import Config
+from hallway.device import termux
 from hallway.errors import HallwayError, RpcError
 from hallway.home import Home
 
-from .support import ROOT, ServerCase, free_port, in_thread, python_command, wait_until
+from .support import (
+    ROOT,
+    ServerCase,
+    free_port,
+    in_thread,
+    pretend_programs,
+    python_command,
+    wait_until,
+)
 from .test_03_cli import CommandCase
 
 SLOW = """
@@ -82,6 +91,12 @@ class BackgroundCase(ServerCase):
     def read_log(self):
         with open(self.place.log, encoding="utf-8") as file:
             return file.read()
+
+    def freeze(self, pid):
+        """As Android does it. The test ends the server, or lets it go on."""
+        os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(os.kill, pid, signal.SIGCONT)
+        os.waitpid(pid, os.WUNTRACED)  # else it could still answer
 
     def call(self, name, **arguments):
         with background.client(self.home) as client:
@@ -191,8 +206,7 @@ class Running(BackgroundCase):
     def test_what_does_not_answer(self):
         """Such as a server that Android has frozen."""
         pid = self.start()["pid"]
-        os.kill(pid, signal.SIGSTOP)
-        self.addCleanup(os.kill, pid, signal.SIGCONT)
+        self.freeze(pid)
         real = control.client
         with (
             mock.patch.object(control, "client", lambda home, timeout: real(home, timeout=0.3)),
@@ -234,8 +248,7 @@ class Restarting(BackgroundCase):
 
     def test_what_does_not_answer(self):
         pid = self.start()["pid"]
-        os.kill(pid, signal.SIGSTOP)
-        self.addCleanup(os.kill, pid, signal.SIGCONT)
+        self.freeze(pid)
         real = control.client
         with (
             mock.patch.object(control, "client", lambda home, timeout: real(home, timeout=0.3)),
@@ -386,6 +399,60 @@ class Http(BackgroundCase):
             self.assertEqual(self.call("slow"), "done")
         background.restart(self.home)
         self.assertEqual(background.status(self.home)["problems"], {})
+
+
+class LikeASession(BackgroundCase):
+    """Programs that begin with "#!/usr/bin/env node" need a library of Termux on Android."""
+
+    def variables(self, *libraries, **others):
+        """What Termux:Boot gives to a program."""
+        prefix = os.path.join(self.tempdir(), "com.termux", "files", "usr")
+        os.makedirs(os.path.join(prefix, "lib"))
+        for name in libraries:
+            with open(os.path.join(prefix, "lib", name), "w"):
+                pass
+        change = mock.patch.dict(os.environ, {"PREFIX": prefix})
+        change.start()
+        self.addCleanup(change.stop)
+        return {"PREFIX": prefix, "PATH": os.environ["PATH"], **others}
+
+    def test_the_library(self):
+        new, old = "libtermux-exec-ld-preload.so", "libtermux-exec.so"
+        # Android's linker is strict: with a file that is no library, nothing starts.
+        works = mock.patch.object(termux.programs, "run", return_value=mock.Mock(code=0))
+        works.start()
+        self.addCleanup(works.stop)
+        for libraries, given, expected in (
+            ([new, old], {}, f"lib/{new}"),
+            ([old], {}, f"lib/{old}"),
+            ([], {}, None),
+            ([new], {"LD_PRELOAD": "/other.so"}, "/other.so"),
+            ([new], {"LD_PRELOAD": ""}, ""),
+        ):
+            with self.subTest(libraries, given=given):
+                before = self.variables(*libraries, **given)
+                found = termux.like_a_session(before)
+                library = found.get("LD_PRELOAD")
+                shown = library and library.replace(before["PREFIX"] + os.sep, "")
+                self.assertEqual(shown, expected)
+                self.assertEqual({**found, "LD_PRELOAD": ""}, {**before, "LD_PRELOAD": ""})
+
+    def test_a_phone_that_does_not_allow_it(self):
+        pretend_programs(self, env='test -z "$LD_PRELOAD"')
+        before = self.variables("libtermux-exec-ld-preload.so")
+        self.assertEqual(termux.like_a_session(before), before)
+        with mock.patch.object(termux.programs, "run", side_effect=OSError("no")):
+            self.assertEqual(termux.like_a_session(before), before)
+
+    def test_elsewhere(self):
+        with mock.patch.object(termux, "is_termux", return_value=False):
+            before = self.variables("libtermux-exec-ld-preload.so")
+            self.assertEqual(termux.like_a_session(before), before)
+
+    def test_the_server_gets_it(self):
+        with mock.patch.object(termux, "like_a_session", lambda env: {**env, "HALL_SECRET": "42"}):
+            self.start()
+        self.assertEqual(self.call("secret"), "42")
 
 
 class WakeLock(BackgroundCase):

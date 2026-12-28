@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import random
 import shutil
 import socket
 import sys
@@ -20,6 +21,8 @@ from hallway.device import termux
 from hallway.protocol import versions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+#: Android has no /bin/sh. Sessions of Termux find it anyway, but tests may run outside of them.
+SHELL = shutil.which("sh") or "/bin/sh"
 TOKEN = "test-token-1234"
 
 MODERN_META = {
@@ -279,7 +282,7 @@ def pretend_programs(case, **scripts):
     for name, script in scripts.items():
         path = os.path.join(folder, name.replace("_", "-"))
         with open(path, "w", encoding="utf-8") as file:
-            file.write(f"#!/bin/sh\n{script}\n")
+            file.write(f"#!{SHELL}\n{script}\n")
         os.chmod(path, 0o755)
     paths = f"{folder}{os.pathsep}{os.environ['PATH']}"
     change = mock.patch.dict(os.environ, {"PATH": paths, "TMPDIR": folder})
@@ -301,9 +304,18 @@ def age(folder):
 
 
 def free_port():
-    """A port on which nothing else listens at the moment."""
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        return server.getsockname()[1]
+    """A port on which nothing else listens at the moment.
+
+    It is below those that the system gives to connections. Tests that run at the
+    same time make a lot of them, and one could get this port before it is used.
+    """
+    while True:
+        port = random.randrange(20_000, 32_000)
+        try:
+            with socket.create_server(("127.0.0.1", port)):
+                return port
+        except OSError:
+            pass  # taken
 
 
 def python_command(code):
